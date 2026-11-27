@@ -38,7 +38,7 @@ if(NDSCART_ENABLE_ROM)
     # Keep the USB descriptor at 64 bytes per packet, staging several packets at once.
     target_compile_definitions(ndscart PRIVATE
         CFG_TUD_CDC_EP_BUFSIZE=1024 CFG_TUD_CDC_RX_BUFSIZE=2048 CFG_TUD_CDC_TX_BUFSIZE=32768)
-    target_sources(ndscart PRIVATE firmware/cart_rom.c)
+    target_sources(ndscart PRIVATE firmware/cart_rom.c firmware/lz4.c)
     target_compile_definitions(ndscart PRIVATE NDSCART_ENABLE_ROM=1)
 endif()
 if(NDSCART_ENABLE_SAVE)

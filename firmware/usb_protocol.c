@@ -5,6 +5,7 @@
 #include "pico/stdio.h"
 #ifdef NDSCART_ENABLE_ROM
 #include "cart_bus.h"
+#include "lz4.h"
 #endif
 
 enum { VERSION = 1, HEADER_SIZE = 10, CRC_SIZE = 4 };
@@ -105,6 +106,29 @@ static size_t pack_rom(uint8_t *out, const uint32_t *data, size_t size) {
     }
     return end;
 }
+
+static size_t compress_rom(uint8_t *out, const void *data, size_t size) {
+    enum { SECTORS = 0, LZ4 = 1, MIN_LZ4_INPUT = CART_HEADER_SIZE };
+    static LZ4_stream_t state;
+    static char compressed[CART_ROM_BATCH_BYTES];
+
+    size_t sectors = pack_rom(out + 1, data, size);
+    size_t limit = sectors ? sectors : size - 1;
+    /* Once sector encoding leaves at most 512 bytes, further savings are negligible. */
+    if (limit > MIN_LZ4_INPUT) {
+        int count = LZ4_compress_fast_extState(&state, data, compressed, (int)size, (int)(limit - 1), 1);
+        if (count > 0) {
+            out[0] = LZ4;
+            memcpy(out + 1, compressed, (size_t)count);
+            return (size_t)count + 1;
+        }
+    }
+    if (sectors) {
+        out[0] = SECTORS;
+        return sectors + 1;
+    }
+    return 0;
+}
 #endif
 
 static void reply(uint8_t opcode, uint16_t id, enum ndsc_status status,
@@ -125,6 +149,7 @@ static void reply(uint8_t opcode, uint16_t id, enum ndsc_status status,
     size_t packed = 0;
 #ifdef NDSCART_ENABLE_ROM
     if (opcode == NDSC_ROM_PACKED && size) packed = pack_rom(body, data, size);
+    if (opcode == NDSC_ROM_LZ4 && size) packed = compress_rom(body, data, size);
 #endif
     if (packed) payload = 1 + address_size + packed;
     else if (size) memcpy(body, data, size);

@@ -260,12 +260,11 @@ export async function readBanner(link, key, header) {
   });
 }
 
-export async function dumpRom(link, key, header, mode, writable, progress, signal, batch = false, format = "raw", dsiKey, packed = false) {
+export async function dumpRom(link, key, header, mode, writable, progress, signal, batch = false, format = "raw", dsiKey, batchOpcode = OP.romBatch) {
   if (header.unit === 2 && (!header.dsi || !dsiKey)) throw new Error("DSi firmware support and an ARM7i BIOS key are required.");
   if ((header.unit !== 0 && header.unit !== 2) || header.used < 0x8000 || header.used > header.nominal ||
       header.headerSize < BLOCK || header.headerSize > header.used) throw new Error("Invalid ROM size.");
   const length = mode === "trimmed" ? header.used : header.nominal;
-  const batchOpcode = packed ? OP.romPacked : OP.romBatch;
   const hash = new SHA256();
   const buffer = new Uint8Array(batch ? ROM_BATCH_BYTES * ROM_REQUEST_WINDOW : ROM_BATCH_BYTES);
   let buffered = 0;
@@ -282,7 +281,7 @@ export async function dumpRom(link, key, header, mode, writable, progress, signa
         const addresses = sizes.map((_, index) => addressBytes(offset + index * blockSize));
         const requests = sizes.map((size, index) => join(addresses[index], Uint8Array.of(size / BLOCK)));
         const replies = await link.requestMany(batchOpcode, requests, 3000);
-        blocks = replies.map((reply, index) => checkedBlock(reply, addresses[index], sizes[index], packed));
+        blocks = replies.map((reply, index) => checkedBlock(reply, addresses[index], sizes[index], batchOpcode));
       } else {
         blocks = [batch ?
           await readBlock(link, batchOpcode, offset, Uint8Array.of(sizes[0] / BLOCK), sizes[0]) :

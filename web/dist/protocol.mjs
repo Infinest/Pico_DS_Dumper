@@ -9,7 +9,7 @@ export const OP = Object.freeze({
   info: 1, status: 2, header: 3, chipId: 4,
   romBegin: 5, romRead: 6, romEnd: 7, saveProbe: 8, saveRead: 9,
   restoreChallenge: 10, restoreArm: 11, restorePage: 12, restoreEnd: 13,
-  banner: 14, romBatch: 15, extendedHeader: 16, romPacked: 17,
+  banner: 14, romBatch: 15, extendedHeader: 16, romPacked: 17, romLz4: 18,
 });
 
 const STATUS = [
@@ -62,7 +62,8 @@ export function hex(bytes) {
 export const viewOf = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 function payloadLimit(opcode) {
-  return opcode === (OP.romBatch | 0x80) || opcode === (OP.romPacked | 0x80) ? ROM_BATCH_BYTES + 5 : MAX_PAYLOAD;
+  return opcode === (OP.romBatch | 0x80) || opcode === (OP.romPacked | 0x80) || opcode === (OP.romLz4 | 0x80)
+    ? ROM_BATCH_BYTES + 5 : MAX_PAYLOAD;
 }
 
 export function makeFrame(opcode, id, payload = new Uint8Array()) {
@@ -239,7 +240,7 @@ export async function readBlock(link, opcode, offset, options = new Uint8Array()
       if (error instanceof ResponseTimeout && attempt < 2) continue;
       throw error;
     }
-    return checkedBlock(reply, address, length, opcode === OP.romPacked);
+    return checkedBlock(reply, address, length, opcode);
   }
 }
 
@@ -265,12 +266,60 @@ function unpackSectors(body, length) {
   return cursor === body.length ? data : null;
 }
 
-export function checkedBlock(reply, address, length, packed = false) {
+function unpackLz4(body, length) {
+  const out = new Uint8Array(length);
+  let input = 0, output = 0;
+
+  function readLength(size) {
+    if (size < 15) return size;
+    while (input < body.length) {
+      const extra = body[input++];
+      size += extra;
+      if (extra !== 255) return size;
+    }
+    return -1;
+  }
+
+  while (input < body.length) {
+    const token = body[input++];
+    const literals = readLength(token >>> 4);
+    if (literals < 0 || literals > body.length - input || literals > length - output) return null;
+    out.set(body.subarray(input, input + literals), output);
+    output += literals;
+    input += literals;
+    if (input === body.length) return output === length ? out : null;
+    if (input + 2 > body.length) return null;
+
+    const offset = body[input] | (body[input + 1] << 8);
+    input += 2;
+    const size = readLength(token & 15);
+    if (!offset || offset > output || size < 0 || size + 4 > length - output) return null;
+    const end = output + size + 4;
+    if (size + 4 <= offset) {
+      out.copyWithin(output, output - offset, end - offset);
+      output = end;
+    } else {
+      while (output < end) {
+        out[output] = out[output - offset];
+        output++;
+      }
+    }
+  }
+  return null;
+}
+
+export function checkedBlock(reply, address, length, opcode) {
   if (equal(reply.subarray(0, 4), address)) {
     const body = reply.subarray(4);
     if (body.length === length) return body;
-    if (packed && length > 0 && length <= ROM_BATCH_BYTES && length % BLOCK === 0) {
-      const data = unpackSectors(body, length);
+    if (length > 0 && length <= ROM_BATCH_BYTES && length % BLOCK === 0 && body.length < length) {
+      let data;
+      if (opcode === OP.romPacked) {
+        data = unpackSectors(body, length);
+      } else if (opcode === OP.romLz4) {
+        if (body[0] === 0) data = unpackSectors(body.subarray(1), length);
+        if (body[0] === 1) data = unpackLz4(body.subarray(1), length);
+      }
       if (data) return data;
     }
   }

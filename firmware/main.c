@@ -23,13 +23,13 @@ _Static_assert(NDSC_MAX_PAYLOAD >= CART_HEADER_SIZE + 5, "Save block must fit in
 #define STRINGIFY(x) STRINGIFY_VALUE(x)
 
 static const char info[] =
-    "{\"firmware\":\"0.10.1\",\"board\":\"pico2_w\","
+    "{\"firmware\":\"0.10.2\",\"board\":\"pico2_w\","
     "\"capabilities\":[\"info\",\"bus_status\""
 #ifdef NDSCART_ENABLE_HEADER
     ",\"read_header\",\"read_chip_id\""
 #endif
 #ifdef NDSCART_ENABLE_ROM
-    ",\"rom_dump\",\"read_banner\",\"rom_batch\",\"rom_packed\",\"rom_dsi\""
+    ",\"rom_dump\",\"read_banner\",\"rom_batch\",\"rom_packed\",\"lz4\",\"rom_dsi\""
 #endif
 #ifdef NDSCART_ENABLE_SAVE
     ",\"save_probe\",\"save_dump\",\"save_profiles\""
@@ -60,6 +60,8 @@ static const char info[] =
     ",\"data_count\":" STRINGIFY(CART_DATA_COUNT)
     ",\"clk\":" STRINGIFY(CART_CLK) ",\"rom_cs\":" STRINGIFY(CART_ROM_CS)
     ",\"reset\":" STRINGIFY(CART_RESET) ",\"save_cs\":" STRINGIFY(CART_SAVE_CS) "}}";
+
+_Static_assert(sizeof(info) <= NDSC_MAX_PAYLOAD, "Info reply exceeds host frame limit");
 
 #define REPLY_LITERAL(opcode, id, json) ndsc_reply(opcode, id, NDSC_OK, json, sizeof(json) - 1)
 
@@ -115,8 +117,9 @@ static void handle(uint8_t opcode, uint16_t id, const uint8_t *payload, size_t s
     }
 #endif
 #ifdef NDSCART_ENABLE_ROM
+    bool batched = opcode == NDSC_ROM_BATCH || opcode == NDSC_ROM_PACKED || opcode == NDSC_ROM_LZ4;
     if (opcode == NDSC_ROM_BEGIN || opcode == NDSC_ROM_READ || opcode == NDSC_ROM_END ||
-        opcode == NDSC_ROM_BANNER || opcode == NDSC_ROM_BATCH || opcode == NDSC_ROM_PACKED) {
+        opcode == NDSC_ROM_BANNER || batched) {
         uint8_t block[CART_HEADER_SIZE];
         enum ndsc_status status = NDSC_INVALID;
         const void *reply = NULL;
@@ -128,7 +131,7 @@ static void handle(uint8_t opcode, uint16_t id, const uint8_t *payload, size_t s
 #endif
             status = cart_rom_begin(payload, size);
         } else if ((opcode == NDSC_ROM_READ && size == 4) ||
-                   ((opcode == NDSC_ROM_BATCH || opcode == NDSC_ROM_PACKED) && size == 5)) {
+                   (batched && size == 5)) {
             uint32_t offset = echo_offset(block, payload);
             uint32_t length = opcode == NDSC_ROM_READ ? CART_HEADER_SIZE : (uint32_t)payload[4] * CART_HEADER_SIZE;
             const uint8_t *data = NULL;
@@ -148,7 +151,7 @@ static void handle(uint8_t opcode, uint16_t id, const uint8_t *payload, size_t s
         }
         if (addressed) {
             ndsc_reply_addressed(opcode, id, status, block, reply, reply_size);
-            if (opcode != NDSC_ROM_READ && reply_size == CART_ROM_BATCH_BYTES && stdio_usb_connected()) {
+            if (batched && reply_size == CART_ROM_BATCH_BYTES && stdio_usb_connected()) {
                 cart_rom_prefetch();
             }
         } else {

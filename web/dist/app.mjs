@@ -1,4 +1,4 @@
-import { SerialLink, crc32, equal } from "./protocol.mjs";
+import { OP, SerialLink, crc32, equal } from "./protocol.mjs";
 import { DS_BIOS_CRC32, DSI_BIOS_CRC32, KEY_BYTES, SAVE_PROFILES, backupSave, canRestore, changedPages, dumpRom,
   extractDsiKey, extractKey, hexCRC32, identify, probeSave, readBanner, readExtendedHeader, readHeader, restoreSave, sha256 } from "./cartridge.mjs";
 
@@ -303,6 +303,9 @@ $("rom-export").addEventListener("change", render);
 $("dump-rom").addEventListener("click", () => run(async signal => {
   const port = link, target = header;
   const { mode, format, extension } = ROM_EXPORTS[$("rom-export").value];
+  const features = firmware.capabilities;
+  const batchOpcode = features.includes("lz4") ? OP.romLz4 :
+    features.includes("rom_packed") ? OP.romPacked : OP.romBatch;
   // A compound picker filter can make the Windows dialog append the suffix twice.
   const pickerExtension = extension.slice(extension.lastIndexOf("."));
   const file = await showSaveFilePicker({ suggestedName: `${basename(target)}${extension}`,
@@ -314,7 +317,7 @@ $("dump-rom").addEventListener("click", () => run(async signal => {
     progress("Reading ROM…", 0, mode === "trimmed" ? target.used : target.nominal, null, started);
     const result = await dumpRom(port, key, target, mode, writer,
       (done, total) => progress("Reading ROM…", done, total, null, started), signal,
-      firmware?.capabilities.includes("rom_batch"), format, dsiKey, firmware?.capabilities.includes("rom_packed"));
+      features.includes("rom_batch"), format, dsiKey, batchOpcode);
     await writer.close();
     activity(`Saved ${file.name} · ${number.format(result.size)} Bytes`, `SHA-256 ${result.hash}`, false, true);
   } catch (error) {
