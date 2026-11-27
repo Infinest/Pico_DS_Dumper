@@ -1,0 +1,17 @@
+.program cart_save
+.side_set 1
+; Mode 0, one TX FIFO word per byte, MSB first. First word is byte count minus one.
+.wrap_target
+    pull block side 0
+    mov x, osr side 0
+next_byte:
+    pull block side 0
+    set y, 7 side 0
+next_bit:
+    out pins, 1 side 0 [1]
+    in pins, 1 side 1
+    jmp y-- next_bit side 1
+    push block side 0
+    jmp x-- next_byte side 0
+    irq wait 1 side 0
+.wrap
