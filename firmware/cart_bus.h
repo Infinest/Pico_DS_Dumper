@@ -15,3 +15,5 @@ bool cart_bus_open(void);
 void cart_bus_close(void);
 bool cart_bus_exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
                        uint32_t blocks, uint32_t block_size, uint32_t *destination);
+bool cart_bus_read_page(const uint8_t command[8], uint32_t clock, uint32_t gap,
+                        uint32_t *destination, void (*while_receiving)(void));

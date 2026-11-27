@@ -39,14 +39,20 @@ static uint64_t reverse_seed(uint64_t seed) {
 }
 
 static void key2(uint8_t *bytes, size_t count) {
-    uint64_t x = seed_x, y = seed_y;
+    /* Only bits 0–38 affect the stream. Keep the taps in 32-bit operations. */
+    uint32_t x = (uint32_t)seed_x, y = (uint32_t)seed_y;
+    uint32_t x_high = seed_x >> 32, y_high = seed_y >> 32;
     for (size_t i = 0; i < count; ++i) {
-        x = (x << 8) | ((x >> 5 ^ x >> 17 ^ x >> 18 ^ x >> 31) & 0xFF);
-        y = (y << 8) | ((y >> 5 ^ y >> 23 ^ y >> 18 ^ y >> 31) & 0xFF);
-        bytes[i] ^= (uint8_t)(x ^ y);
+        uint32_t next_x = (x >> 5 ^ x >> 17 ^ x >> 18 ^ x >> 31 ^ x_high << 1) & 0xff;
+        uint32_t next_y = (y >> 5 ^ y >> 23 ^ y >> 18 ^ y >> 31 ^ y_high << 1) & 0xff;
+        x_high = x >> 24;
+        y_high = y >> 24;
+        x = (x << 8) | next_x;
+        y = (y << 8) | next_y;
+        bytes[i] ^= (uint8_t)(next_x ^ next_y);
     }
-    seed_x = x;
-    seed_y = y;
+    seed_x = ((uint64_t)x_high << 32) | x;
+    seed_y = ((uint64_t)y_high << 32) | y;
 }
 
 static uint16_t crc16(const uint8_t *bytes, size_t count) {
@@ -232,12 +238,22 @@ enum ndsc_status cart_rom_begin(const uint8_t *payload, size_t size) {
     return status;
 }
 
-static bool read_data(uint32_t offset, uint32_t size, uint32_t *destination) {
+static uint32_t page_key2[CART_HEADER_SIZE / sizeof(uint32_t)];
+
+static void prepare_page_key2(void) {
+    memset(page_key2, 0, sizeof page_key2);
+    key2((uint8_t *)page_key2, sizeof page_key2);
+}
+
+static bool read_data(uint32_t offset, uint32_t *destination) {
     uint8_t command[8] = {0xB7, offset >> 24, offset >> 16, offset >> 8, offset};
-    if (!main_read(command, size, destination)) {
+    key2(command, sizeof command);
+    /* PIO and DMA receive the encrypted page while the CPU generates its keystream. */
+    if (!cart_bus_read_page(command, data_clock, data_gap, destination, prepare_page_key2)) {
         cart_rom_end();
         return false;
     }
+    for (size_t i = 0; i < count_of(page_key2); ++i) destination[i] ^= page_key2[i];
     return true;
 }
 
@@ -255,7 +271,7 @@ enum ndsc_status cart_rom_banner(uint8_t page, uint8_t data[CART_HEADER_SIZE]) {
         return NDSC_INVALID;
     }
     uint32_t words[CART_HEADER_SIZE / sizeof(uint32_t)];
-    if (!read_data(offset, CART_HEADER_SIZE, words)) {
+    if (!read_data(offset, words)) {
         return NDSC_BUS_ERROR;
     }
     memcpy(data, words, CART_HEADER_SIZE);
@@ -274,7 +290,7 @@ static enum ndsc_status read_range(uint32_t offset, uint32_t size, uint8_t *data
         } else if (twl_secure_start && offset >= twl_secure_start && offset - twl_secure_start < sizeof twl_secure_area) {
             memcpy(data, twl_secure_area + offset - twl_secure_start, step);
         } else {
-            if (!read_data(offset, step, (uint32_t *)data)) return NDSC_BUS_ERROR;
+            if (!read_data(offset, (uint32_t *)data)) return NDSC_BUS_ERROR;
         }
         data += step;
         offset += step;

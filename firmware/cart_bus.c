@@ -58,8 +58,9 @@ static uint32_t command_word(const uint8_t *bytes) {
            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-bool cart_bus_exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
-                       uint32_t blocks, uint32_t block_size, uint32_t *destination) {
+static bool exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
+                     uint32_t blocks, uint32_t block_size, uint32_t *destination,
+                     void (*while_receiving)(void)) {
     if (state_machine < 0 || (clock != CART_CLOCK_HZ && clock != CART_CLOCK_FAST_HZ) ||
         blocks == 0 || blocks > 16 || block_size > 8192 || (block_size & 3u) ||
         (!block_size && blocks != 1) || gap > 0x1FFF) {
@@ -105,6 +106,7 @@ bool cart_bus_exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
     pio_sm_set_enabled(pio, sm, true);
 
     absolute_time_t timeout = make_timeout_time_ms(25);
+    if (while_receiving) while_receiving();
     bool complete = false;
     while (!time_reached(timeout)) {
         if (pio_interrupt_get(pio, 0) && !dma_channel_is_busy(dma)) {
@@ -121,6 +123,16 @@ bool cart_bus_exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
     }
     pio_interrupt_clear(pio, 0);
     return complete;
+}
+
+bool cart_bus_exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
+                       uint32_t blocks, uint32_t block_size, uint32_t *destination) {
+    return exchange(command, clock, gap, blocks, block_size, destination, NULL);
+}
+
+bool cart_bus_read_page(const uint8_t command[8], uint32_t clock, uint32_t gap,
+                        uint32_t *destination, void (*while_receiving)(void)) {
+    return exchange(command, clock, gap, 1, CART_HEADER_SIZE, destination, while_receiving);
 }
 
 bool cart_bus_open(void) {
