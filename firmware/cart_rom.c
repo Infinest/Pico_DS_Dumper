@@ -9,6 +9,7 @@
 enum {
     HEADER_AREA = 0x1000, SECURE_START = 0x4000, MAIN_START = 0x8000,
     SECURE_GAP = 0x910, SECURE_BLOCK = 0x1000, SECURE_BLOCK_GAP = 0x18,
+    ZERO_GAP_READ_TURNAROUND = 24,
     SECURE_RESPONSE = SECURE_GAP + SECURE_BLOCK + 7 * SECURE_BLOCK_GAP,
 };
 static uint32_t header_area[HEADER_AREA / 4];
@@ -315,7 +316,9 @@ static bool read_data(uint32_t offset, uint32_t *destination) {
     uint8_t command[8] = {0xB7, offset >> 24, offset >> 16, offset >> 8, offset};
     key2(command, sizeof command);
     /* PIO and DMA receive the encrypted page while the CPU generates its keystream. */
-    if (!cart_bus_read_page(command, data_clock, data_gap, destination, prepare_page_key2)) {
+    /* Zero-gap MROM needs extra time to drive the bus after the B7 command. */
+    const uint32_t gap = data_gap ? data_gap : ZERO_GAP_READ_TURNAROUND;
+    if (!cart_bus_read_page(command, data_clock, gap, destination, prepare_page_key2)) {
         cart_rom_end();
         return false;
     }

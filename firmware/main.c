@@ -24,7 +24,7 @@ _Static_assert(NDSC_MAX_PAYLOAD >= CART_HEADER_SIZE + 5, "Save block must fit in
 #define STRINGIFY(x) STRINGIFY_VALUE(x)
 
 static const char info[] =
-    "{\"firmware\":\"0.11.0\",\"board\":\"pico2_w\","
+    "{\"firmware\":\"0.11.1\",\"board\":\"pico2_w\","
     "\"capabilities\":[\"info\",\"bus_status\""
 #ifdef NDSCART_ENABLE_HEADER
     ",\"read_header\",\"read_chip_id\""
