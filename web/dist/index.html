@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>Pico DS Dumper</title>
   <link rel="stylesheet" href="./styles.css">
@@ -12,9 +12,15 @@
 <body>
   <main class="console">
     <section class="screen" aria-labelledby="page-title">
+      <canvas id="screen-grid" class="screen-grid" aria-hidden="true"></canvas>
       <header class="screen-bar">
         <h1 id="page-title" class="brand"><span class="dual-screen-icon" aria-hidden="true"></span>Pico DS Dumper</h1>
         <div class="screen-controls">
+          <fieldset id="theme-switch" class="theme-switch" aria-label="Color theme">
+            <label><input type="radio" name="theme" value="auto" checked><span>Auto</span></label>
+            <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+            <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+          </fieldset>
           <button id="connect" class="primary connect" type="button">Connect Pico</button>
           <div class="usb-status">
             <span id="connection-status" class="connection" role="status">USB disconnected</span>
@@ -74,7 +80,7 @@
             <div class="cartridge">
               <div class="game">
                 <div class="icon-box">
-                  <span id="icon-placeholder" class="placeholder" role="img" aria-label="No game icon">X</span>
+                  <span id="icon-placeholder" class="placeholder" role="img" aria-label="No game icon"></span>
                   <canvas id="icon" width="32" height="32" aria-label="Game icon" role="img" hidden></canvas>
                 </div>
                 <div>

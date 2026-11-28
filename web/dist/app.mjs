@@ -6,6 +6,7 @@ const $ = id => document.getElementById(id);
 const set = (id, value) => { $(id).textContent = value; };
 const STORAGE_KEY = "pico-ds-dumper.key1.v1";
 const DSI_STORAGE_KEY = "pico-ds-dumper.dsi-key1.v1";
+const THEME_STORAGE_KEY = "pico-ds-dumper.theme";
 const filePickerAvailable = typeof showSaveFilePicker === "function";
 const ROM_EXPORTS = {
   full: { mode: "nominal", format: "emulator", extension: ".nds" },
@@ -16,6 +17,65 @@ const serialAvailable = "serial" in navigator;
 const number = new Intl.NumberFormat("en-US");
 const hexWord = n => n.toString(16).padStart(4, "0").toUpperCase();
 const mib = n => n ? `${number.format(Number((n / 1048576).toFixed(2)))} MiB` : "–";
+
+const themeSwitch = $("theme-switch");
+let savedTheme;
+try { savedTheme = localStorage.getItem(THEME_STORAGE_KEY); } catch {}
+const selectedTheme = [...themeSwitch.querySelectorAll("input")].find(input => input.value === savedTheme);
+if (selectedTheme) {
+  selectedTheme.checked = true;
+  document.documentElement.dataset.theme = selectedTheme.value;
+}
+themeSwitch.addEventListener("change", event => {
+  const theme = event.target.value;
+  document.documentElement.dataset.theme = theme;
+  drawScreenGrid();
+  try { localStorage.setItem(THEME_STORAGE_KEY, theme); } catch {}
+});
+
+const screenGrid = $("screen-grid");
+const gridContext = screenGrid.getContext("2d");
+
+function drawScreenGrid() {
+  if (!gridContext) return;
+  const { width, height } = screenGrid;
+  const scale = window.devicePixelRatio || 1;
+  const gridStep = Math.max(1, Math.round(18 * scale));
+  const scanlineStep = Math.max(1, Math.round(3 * scale));
+  const lineWidth = Math.max(1, Math.round(scale));
+
+  gridContext.clearRect(0, 0, width, height);
+  gridContext.fillStyle = getComputedStyle(screenGrid).color;
+  gridContext.globalAlpha = 0.62;
+  for (let y = 0; y < height; y += scanlineStep) gridContext.fillRect(0, y, width, lineWidth);
+  gridContext.globalAlpha = 1;
+  for (let x = 0; x < width; x += gridStep) gridContext.fillRect(x, 0, lineWidth, height);
+  for (let y = 0; y < height; y += gridStep) gridContext.fillRect(0, y, width, lineWidth);
+}
+
+function resizeScreenGrid() {
+  const { left, top, right, bottom } = screenGrid.getBoundingClientRect();
+  const scale = window.devicePixelRatio || 1;
+  // Snap both edges so half-pixel centering does not stretch the bitmap.
+  const width = Math.round(right * scale) - Math.round(left * scale);
+  const height = Math.round(bottom * scale) - Math.round(top * scale);
+  if (screenGrid.width !== width) screenGrid.width = width;
+  if (screenGrid.height !== height) screenGrid.height = height;
+  drawScreenGrid();
+}
+
+function watchScreenResolution() {
+  matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", () => {
+    resizeScreenGrid();
+    watchScreenResolution();
+  }, { once: true });
+}
+
+new ResizeObserver(resizeScreenGrid).observe(screenGrid);
+window.addEventListener("resize", resizeScreenGrid);
+watchScreenResolution();
+
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawScreenGrid);
 
 let link, firmware, header, save, icon, iconNote, probeNote;
 let key, dsiKey;
@@ -88,6 +148,8 @@ function render() {
   set("firmware", connected ? `Pico 2 W · Firmware ${firmware.firmware}` : "No Pico connected");
   set("ds-bios-status", key ? "DS key saved in this browser." : "Required to use the cartridge tools.");
   set("dsi-bios-status", dsiKey ? "DSi key saved in this browser." : "Also required when dumping DSi-enhanced ROMs.");
+  $("import-ds-bios").hidden = Boolean(key);
+  $("import-dsi-bios").hidden = Boolean(dsiKey);
   $("forget-ds-bios").hidden = !key;
   $("forget-dsi-bios").hidden = !dsiKey;
   set("cartridge-title", header?.title || "No cartridge read");
