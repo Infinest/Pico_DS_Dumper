@@ -20,7 +20,6 @@
 !/web/dist/app.mjs
 !/web/dist/cartridge.mjs
 !/web/dist/protocol.mjs
-!/web/dist/sha256.mjs
 
 !/.github/
 /.github/*

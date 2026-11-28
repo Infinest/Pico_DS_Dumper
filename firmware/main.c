@@ -23,7 +23,7 @@ _Static_assert(NDSC_MAX_PAYLOAD >= CART_HEADER_SIZE + 5, "Save block must fit in
 #define STRINGIFY(x) STRINGIFY_VALUE(x)
 
 static const char info[] =
-    "{\"firmware\":\"0.10.3\",\"board\":\"pico2_w\","
+    "{\"firmware\":\"0.10.9\",\"board\":\"pico2_w\","
     "\"capabilities\":[\"info\",\"bus_status\""
 #ifdef NDSCART_ENABLE_HEADER
     ",\"read_header\",\"read_chip_id\""
@@ -78,9 +78,11 @@ static uint32_t echo_offset(uint8_t *block, const uint8_t *payload) {
 
 static void handle(uint8_t opcode, uint16_t id, const uint8_t *payload, size_t size) {
 #ifdef NDSCART_ENABLE_RESTORE
-    if (opcode >= NDSC_RESTORE_CHALLENGE && opcode <= NDSC_RESTORE_END) {
+    if ((opcode >= NDSC_RESTORE_CHALLENGE && opcode <= NDSC_RESTORE_END) ||
+        opcode == NDSC_RESTORE_RESOLVE) {
 #ifdef NDSCART_ENABLE_ROM
-        if (cart_rom_open()) {
+        if (cart_rom_open() && (!cart_rom_nand_can_restore() || opcode == NDSC_RESTORE_RESOLVE ||
+                                (opcode == NDSC_RESTORE_CHALLENGE && size != 0))) {
             ndsc_reply(opcode, id, NDSC_LOCKED, NULL, 0);
             return;
         }
@@ -117,6 +119,15 @@ static void handle(uint8_t opcode, uint16_t id, const uint8_t *payload, size_t s
     }
 #endif
 #ifdef NDSCART_ENABLE_ROM
+    if (opcode == NDSC_NAND_READ) {
+        uint8_t address[4];
+        uint32_t block[CART_HEADER_SIZE / 4];
+        enum ndsc_status status = NDSC_INVALID;
+        if (size == sizeof address) status = cart_rom_nand_read(echo_offset(address, payload), block);
+        if (status == NDSC_OK) ndsc_reply_addressed(opcode, id, status, address, block, sizeof block);
+        else ndsc_reply(opcode, id, status, NULL, 0);
+        return;
+    }
     bool batched = opcode == NDSC_ROM_BATCH || opcode == NDSC_ROM_PACKED || opcode == NDSC_ROM_LZ4;
     if (opcode == NDSC_ROM_BEGIN || opcode == NDSC_ROM_READ || opcode == NDSC_ROM_END ||
         opcode == NDSC_ROM_BANNER || batched) {
@@ -233,6 +244,7 @@ int main(void) {
             ndsc_reset();
 #ifdef NDSCART_ENABLE_RESTORE
             cart_restore_forget();
+            cart_save_clear_resolution();
 #endif
 #ifdef NDSCART_ENABLE_SAVE
             cart_save_forget();

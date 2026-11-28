@@ -3,135 +3,169 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>Pico DS Dumper</title>
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.mjs" type="module"></script>
 </head>
 <body>
-  <header class="site-head">
-    <div class="shell header-row">
-      <div class="brand"><span class="brand-icon" aria-hidden="true">DS</span><span>Pico DS Dumper</span></div>
-      <span id="connection-status" class="connection" role="status">USB disconnected</span>
-    </div>
-  </header>
-
-  <main class="shell">
-    <div class="page-heading">
-      <h1 id="page-title">Setup</h1>
-      <button id="connect" class="primary" type="button">Connect Pico</button>
-    </div>
-    <noscript>Enable JavaScript in Chrome to connect over USB.</noscript>
-    <p id="support" role="status" hidden></p>
-
-    <div class="workspace">
-      <section id="cartridge-panel" class="panel cartridge" aria-labelledby="cartridge-title" hidden>
-        <div class="game">
-          <div class="icon-box">
-            <span id="icon-placeholder" class="placeholder" role="img" aria-label="No game icon">X</span>
-            <canvas id="icon" width="32" height="32" aria-label="Game icon" role="img" hidden></canvas>
-          </div>
-          <div>
-            <h2 id="cartridge-title">No cartridge read</h2>
-            <p id="banner-title" class="banner-title"></p>
+  <main class="console">
+    <section class="screen" aria-labelledby="page-title">
+      <header class="screen-bar">
+        <h1 id="page-title" class="brand"><span class="dual-screen-icon" aria-hidden="true"></span>Pico DS Dumper</h1>
+        <div class="screen-controls">
+          <button id="connect" class="primary connect" type="button">Connect Pico</button>
+          <div class="usb-status">
+            <span id="connection-status" class="connection" role="status">USB disconnected</span>
+            <p id="firmware" hidden></p>
           </div>
         </div>
-        <dl class="facts">
-          <div><dt>Game Code</dt><dd id="game-code">–</dd></div>
-          <div><dt>Revision</dt><dd id="revision">–</dd></div>
-          <div><dt>ROM capacity</dt><dd id="capacity">–</dd></div>
-          <div><dt>Used ROM size</dt><dd id="used-size">–</dd></div>
-          <div><dt>Header CRC</dt><dd id="header-crc">–</dd></div>
-          <div><dt>Logo CRC</dt><dd id="logo-crc">–</dd></div>
-        </dl>
-        <div class="action-row">
-          <button id="refresh" type="button" disabled>Read cartridge again</button>
-        </div>
-      </section>
+      </header>
 
-      <aside class="panel setup" aria-labelledby="setup-title">
-        <h2 id="setup-title">Pico and BIOS</h2>
-        <section aria-labelledby="firmware-title">
-          <h3 id="firmware-title">Pico 2 W</h3>
-          <p id="firmware">No Pico connected</p>
-        </section>
-        <section aria-labelledby="ds-bios-title">
-          <h3 id="ds-bios-title">DS ARM7 BIOS</h3>
-          <p id="ds-bios-file-info"><code>bios7.bin</code> or <code>NDS_Bios7.bin</code><br>16 KiB · CRC32 <code id="ds-bios-crc"></code></p>
-          <p id="ds-bios-status" role="status">Required to use the cartridge tools.</p>
-          <input id="ds-bios-file" type="file" hidden>
-          <div class="action-row">
-            <button id="import-ds-bios" type="button" aria-describedby="ds-bios-file-info">Choose DS BIOS file</button>
-            <button id="forget-ds-bios" class="quiet" type="button" hidden>Forget DS key</button>
+      <div class="screen-content">
+        <noscript>Enable JavaScript in Chrome to connect over USB.</noscript>
+        <p id="support" class="screen-note" role="status" hidden></p>
+        <p id="setup-status" class="screen-note" role="status" hidden></p>
+
+        <section class="bios" aria-labelledby="setup-title">
+          <h2 id="setup-title" class="menu-heading">BIOS files</h2>
+          <div class="tile-grid">
+            <section class="tile" aria-labelledby="ds-bios-title">
+              <div class="tile-heading">
+                <span class="tile-icon icon-chip" aria-hidden="true"></span>
+                <h3 id="ds-bios-title">DS ARM7 BIOS</h3>
+              </div>
+              <div class="tile-body">
+                <p id="ds-bios-file-info" class="file-info"><code>bios7.bin</code> or <code>NDS_Bios7.bin</code><br>16 KiB · CRC32 <code id="ds-bios-crc"></code></p>
+                <p id="ds-bios-status" role="status">Required to use the cartridge tools.</p>
+                <input id="ds-bios-file" type="file" hidden>
+                <div class="action-row">
+                  <button id="import-ds-bios" type="button" aria-describedby="ds-bios-file-info">Choose DS BIOS file</button>
+                  <button id="forget-ds-bios" class="quiet" type="button" hidden>Forget DS key</button>
+                </div>
+              </div>
+            </section>
+            <section class="tile" aria-labelledby="dsi-bios-title">
+              <div class="tile-heading">
+                <span class="tile-icon icon-chip icon-dsi" aria-hidden="true"></span>
+                <h3 id="dsi-bios-title">DSi ARM7 BIOS</h3>
+              </div>
+              <div class="tile-body">
+                <p id="dsi-bios-file-info" class="file-info"><code>dsi_bios7.bin</code> or <code>NDS_Bios7i.bin</code><br>64 KiB · CRC32 <code id="dsi-bios-crc"></code></p>
+                <p id="dsi-bios-status" role="status">Also required when dumping DSi-enhanced ROMs.</p>
+                <input id="dsi-bios-file" type="file" hidden>
+                <div class="action-row">
+                  <button id="import-dsi-bios" type="button" aria-describedby="dsi-bios-file-info">Choose DSi BIOS file</button>
+                  <button id="forget-dsi-bios" class="quiet" type="button" hidden>Forget DSi key</button>
+                </div>
+              </div>
+            </section>
           </div>
         </section>
-        <section aria-labelledby="dsi-bios-title">
-          <h3 id="dsi-bios-title">DSi ARM7 BIOS</h3>
-          <p id="dsi-bios-file-info"><code>dsi_bios7.bin</code> or <code>NDS_Bios7i.bin</code><br>64 KiB · CRC32 <code id="dsi-bios-crc"></code></p>
-          <p id="dsi-bios-status" role="status">Also required when dumping DSi-enhanced ROMs.</p>
-          <input id="dsi-bios-file" type="file" hidden>
-          <div class="action-row">
-            <button id="import-dsi-bios" type="button" aria-describedby="dsi-bios-file-info">Choose DSi BIOS file</button>
-            <button id="forget-dsi-bios" class="quiet" type="button" hidden>Forget DSi key</button>
+
+        <section id="cartridge-panel" class="cartridge-info" aria-labelledby="cartridge-info-title" hidden>
+          <h2 id="cartridge-info-title" class="menu-heading">Info</h2>
+          <section class="tile" aria-labelledby="cartridge-card-title">
+            <div class="tile-heading">
+              <span class="tile-icon icon-cartridge" aria-hidden="true"></span>
+              <h3 id="cartridge-card-title">Cartridge</h3>
+            </div>
+            <div class="cartridge">
+              <div class="game">
+                <div class="icon-box">
+                  <span id="icon-placeholder" class="placeholder" role="img" aria-label="No game icon">X</span>
+                  <canvas id="icon" width="32" height="32" aria-label="Game icon" role="img" hidden></canvas>
+                </div>
+                <div>
+                  <h4 id="cartridge-title">No cartridge read</h4>
+                  <p id="banner-title" class="banner-title"></p>
+                </div>
+              </div>
+              <div class="cartridge-meta">
+                <dl class="facts">
+                  <div><dt>Game Code</dt><dd id="game-code">–</dd></div>
+                  <div><dt>Revision</dt><dd id="revision">–</dd></div>
+                  <div><dt>ROM capacity</dt><dd id="capacity">–</dd></div>
+                  <div><dt>Used ROM size</dt><dd id="used-size">–</dd></div>
+                  <div><dt>Header CRC</dt><dd id="header-crc">–</dd></div>
+                  <div><dt>Logo CRC</dt><dd id="logo-crc">–</dd></div>
+                </dl>
+                <button id="refresh" type="button" disabled>Read cartridge again</button>
+              </div>
+            </div>
+          </section>
+          <section id="activity-panel" class="tile activity" aria-labelledby="activity-title" hidden>
+            <div class="tile-heading">
+              <span class="tile-icon icon-activity" aria-hidden="true"></span>
+              <h3 id="activity-title">Activity</h3>
+              <button id="cancel" type="button" hidden>Cancel</button>
+            </div>
+            <div class="tile-body">
+              <progress id="progress" max="100" value="0" aria-label="Progress" hidden></progress>
+              <p id="activity" role="status" aria-live="polite">Ready.</p>
+              <p id="detail" class="detail" hidden></p>
+            </div>
+          </section>
+        </section>
+
+        <section id="cartridge-actions" class="cartridge-tools" aria-labelledby="tools-title" hidden>
+          <h2 id="tools-title" class="menu-heading">Tools</h2>
+          <div class="tile-grid">
+            <section class="tile" aria-labelledby="rom-title">
+              <div class="tile-heading">
+                <span class="tile-icon icon-rom" aria-hidden="true"></span>
+                <h3 id="rom-title">ROM</h3>
+              </div>
+              <div class="tile-body">
+                <div class="rom-controls">
+                  <label for="rom-export">ROM export</label>
+                  <select id="rom-export">
+                    <option value="full">Full size, decrypted (.nds)</option>
+                    <option value="trimmed">Trimmed, decrypted (.trim.nds)</option>
+                    <option value="encrypted">Full size, encrypted (.nds.enc)</option>
+                  </select>
+                </div>
+                <p id="rom-hint">Read a cartridge to dump its ROM.</p>
+                <button id="dump-rom" class="primary" type="button" disabled>Dump ROM</button>
+              </div>
+            </section>
+
+            <section class="tile" aria-labelledby="save-title">
+              <div class="tile-heading">
+                <span class="tile-icon icon-save" aria-hidden="true"></span>
+                <h3 id="save-title">Save data</h3>
+              </div>
+              <div class="tile-body">
+                <p id="save-status">Checking the save chip.</p>
+                <div id="save-profile-controls" class="save-profile" hidden>
+                  <label for="save-profile">Read-only save profile</label>
+                  <select id="save-profile"><option value="0">Auto-detect</option></select>
+                </div>
+                <div class="action-row">
+                  <button id="backup-save" class="primary" type="button" disabled>Back up save</button>
+                  <button id="restore-pick" type="button" disabled>Restore save</button>
+                  <input id="restore-file" type="file" accept=".sav,application/octet-stream" hidden>
+                </div>
+              </div>
+            </section>
           </div>
         </section>
-        <p id="setup-status" role="status" hidden></p>
-      </aside>
-    </div>
-
-    <div id="cartridge-actions" class="workspace lower" hidden>
-      <section class="panel" aria-labelledby="rom-title">
-        <h2 id="rom-title">ROM</h2>
-        <div class="rom-controls">
-          <label for="rom-export">ROM export</label>
-          <select id="rom-export">
-            <option value="full">Full size, decrypted (.nds)</option>
-            <option value="trimmed">Trimmed, decrypted (.trim.nds)</option>
-            <option value="encrypted">Full size, encrypted (.nds.enc)</option>
-          </select>
-          <button id="dump-rom" class="primary" type="button" disabled>Dump ROM</button>
-        </div>
-        <p id="rom-hint">Read a cartridge to dump its ROM.</p>
-      </section>
-
-      <section class="panel" aria-labelledby="save-title">
-        <h2 id="save-title">Save data</h2>
-        <p id="save-status">Checking the save chip.</p>
-        <div id="save-profile-controls" class="action-row save-profile" hidden>
-          <label for="save-profile">Read-only save profile</label>
-          <select id="save-profile"><option value="0">Auto-detect</option></select>
-        </div>
-        <div class="action-row">
-          <button id="backup-save" class="primary" type="button" disabled>Back up save</button>
-          <button id="restore-pick" type="button" disabled>Restore save</button>
-          <input id="restore-file" type="file" accept=".sav,application/octet-stream" hidden>
-        </div>
-      </section>
-    </div>
-
-    <section id="activity-panel" class="panel activity" aria-labelledby="activity-title" hidden>
-      <div class="activity-top">
-        <h2 id="activity-title">Activity</h2>
-        <button id="cancel" type="button" hidden>Cancel</button>
       </div>
-      <progress id="progress" max="100" value="0" aria-label="Progress" hidden></progress>
-      <p id="activity" role="status" aria-live="polite">Ready.</p>
-      <p id="detail" class="detail" hidden></p>
     </section>
   </main>
 
-  <dialog id="restore-dialog" aria-labelledby="restore-title">
+  <dialog id="restore-dialog" aria-labelledby="restore-title"
+          aria-describedby="restore-warning restore-power">
     <form method="dialog">
-      <h2 id="restore-title">Overwrite the save?</h2>
-      <dl id="restore-details" class="facts"></dl>
-      <p>Keep the Pico connected while writing. Losing power can corrupt the save.</p>
-      <button id="restore-backup" type="button">Choose backup folder</button>
-      <p id="restore-status" role="status"></p>
-      <label for="restore-confirm">Enter <code id="restore-token"></code> to confirm</label>
-      <input id="restore-confirm" type="text" autocomplete="off" spellcheck="false" disabled>
-      <div class="action-row">
-        <button id="restore-cancel" value="cancel" type="submit">Cancel</button>
-        <button id="restore-apply" value="apply" class="destructive" type="submit" disabled>Write save</button>
+      <h2 id="restore-title" class="screen-bar">Overwrite the save?</h2>
+      <div class="dialog-body">
+        <p id="restore-warning">The current save on the cartridge will be lost when you write the selected file. Please back up any existing data if you still need it.</p>
+        <p id="restore-power">Keep the Pico connected while writing. Losing power can corrupt the save.</p>
+        <div class="action-row">
+          <button type="submit" value="cancel" autofocus>Cancel</button>
+          <button class="destructive" type="submit" value="write">Write save</button>
+        </div>
       </div>
     </form>
   </dialog>

@@ -9,7 +9,7 @@ export const OP = Object.freeze({
   info: 1, status: 2, header: 3, chipId: 4,
   romBegin: 5, romRead: 6, romEnd: 7, saveProbe: 8, saveRead: 9,
   restoreChallenge: 10, restoreArm: 11, restorePage: 12, restoreEnd: 13,
-  banner: 14, romBatch: 15, extendedHeader: 16, romPacked: 17, romLz4: 18,
+  banner: 14, romBatch: 15, extendedHeader: 16, romPacked: 17, romLz4: 18, restoreResolve: 19, nandRead: 20,
 });
 
 const STATUS = [

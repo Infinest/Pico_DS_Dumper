@@ -41,3 +41,32 @@ block_gap:
     jmp y-- block_gap side 1 [3]
     jmp read_block  side 1
 .wrap
+
+.program cart_bus_write
+.side_set 2
+; TX: two command words, leading gap, data byte count minus one, payload, dummy.
+.wrap_target
+    mov osr, ~null   side 3
+    out pindirs, 8   side 3
+    pull block       side 3
+    set x, 7         side 3
+write_command:
+    out pins, 8      side 0 [1]
+    pull ifempty block side 1
+    jmp x-- write_command side 1
+    mov x, osr       side 1
+    jmp !x data_count side 1
+write_gap:
+    jmp x-- write_gap side 1 [3]
+data_count:
+    pull block       side 1
+    mov y, osr       side 1
+    pull block       side 1
+write_byte:
+    out pins, 8      side 0 [1]
+    pull ifempty block side 1
+    jmp y-- write_byte side 1
+    mov osr, null    side 1
+    out pindirs, 8   side 1
+    irq wait 0       side 3
+.wrap

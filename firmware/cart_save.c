@@ -1,8 +1,12 @@
 #include "cart_save.h"
+#ifdef NDSCART_ENABLE_ROM
+#include "cart_rom.h"
+#endif
 
 #include <string.h>
 #include "hardware/clocks.h"
 #include "hardware/pio.h"
+#include "hardware/structs/io_bank0.h"
 #include "pico/stdlib.h"
 #include "board_config.h"
 #include "cart_save.pio.h"
@@ -11,10 +15,51 @@
 enum { SPI_READ_STATUS = 0x05, SPI_READ_ID = 0x9F, SPI_READ = 0x03 };
 static uint8_t active_profile;
 static bool infrared;
-enum { IR_BRIDGE_DELAY_US = 63 };
-static uint32_t page_write_capacity;
-#ifdef NDSCART_ENABLE_RESTORE
+static bool bluetooth;
 static bool keep_reset_released;
+enum { IR_BRIDGE_DELAY_US = 63 };
+#ifdef NDSCART_ENABLE_RESTORE
+typedef struct {
+    uint8_t opcode;
+    uint8_t ready_status;
+    uint16_t chunk_size;
+    uint32_t sector_size;
+    uint16_t erase_timeout_ms;
+    uint8_t erase_opcode;
+    bool security_register;
+} write_geometry;
+
+/* Page-write flash erases inside opcode 0x0A. EEPROM and FRAM use opcode 0x02. */
+static const write_geometry flash_write = {.opcode = 0x0a, .chunk_size = CART_SAVE_PAGE_SIZE};
+static const write_geometry fram_write = {.opcode = 0x02, .chunk_size = CART_SAVE_PAGE_SIZE};
+static const write_geometry small_eeprom_write = {.opcode = 0x02, .ready_status = 0xf0, .chunk_size = 16};
+static const write_geometry mirrored_write = {.opcode = 0x02, .chunk_size = 16};
+static uint8_t resolved_profile;
+static uint8_t resolved_header[CART_HEADER_SIZE];
+static uint8_t resolved_id[CART_ID_SIZE];
+static bool mirror_candidate;
+static const write_geometry *active_write;
+enum { MX25_SECTOR_SIZE = 4096, MX25_SECTOR_ERASE = 0x20, M25P64_SECTOR_SIZE = 65536 };
+static const write_geometry mx25l6445e_write = {
+    .opcode = 0x02, .chunk_size = CART_SAVE_PAGE_SIZE, .sector_size = MX25_SECTOR_SIZE,
+    .erase_opcode = MX25_SECTOR_ERASE, .erase_timeout_ms = 350, .security_register = true,
+};
+static const write_geometry m25p64_write = {
+    .opcode = 0x02, .chunk_size = CART_SAVE_PAGE_SIZE, .sector_size = M25P64_SECTOR_SIZE,
+    .erase_opcode = 0xd8, .erase_timeout_ms = 3200,
+};
+static const write_geometry mx25l1021e_write = {
+    .opcode = 0x02, .chunk_size = 32, .sector_size = MX25_SECTOR_SIZE,
+    .erase_opcode = MX25_SECTOR_ERASE, .erase_timeout_ms = 350,
+};
+static uint8_t nor_sector[M25P64_SECTOR_SIZE];
+static uint32_t nor_sector_base;
+static uint32_t nor_sector_received;
+
+void cart_save_cancel_write(void) {
+    nor_sector_received = 0;
+}
+
 #endif
 
 static bool spi_transfer(const uint8_t *command, size_t prefix_length, const uint8_t *tx,
@@ -42,7 +87,7 @@ static bool spi_transfer(const uint8_t *command, size_t prefix_length, const uin
     sm_config_set_sideset_pins(&config, CART_CLK);
     sm_config_set_out_shift(&config, false, false, 32);
     sm_config_set_in_shift(&config, false, false, 32);
-    sm_config_set_clkdiv(&config, (float)clock_get_hz(clk_sys) / (4 * CART_SAVE_CLOCK_HZ));
+    sm_config_set_clkdiv(&config, (float)clock_get_hz(clk_sys) / (4 * (bluetooth ? CART_CLOCK_HZ : CART_SAVE_CLOCK_HZ)));
     pio_sm_init(pio, (uint)sm, (uint)program_offset, &config);
     pio_interrupt_clear(pio, 1);
     uint32_t outputs = (1u << CART_SAVE_MOSI) | (1u << CART_CLK);
@@ -51,8 +96,10 @@ static bool spi_transfer(const uint8_t *command, size_t prefix_length, const uin
     pio_sm_put(pio, (uint)sm, count - 1);
     pio_gpio_init(pio, CART_SAVE_MOSI);
     pio_gpio_init(pio, CART_CLK);
-    /* The IR microcontroller needs time to start after cartridge reset. */
-    busy_wait_us_32(infrared ? 5000 : 2);
+    /* The IR microcontroller needs time to start after cartridge reset.
+     * Let weak pulls settle before sampling the high-impedance address phase. */
+    const bool probe_address = prefix_length == 1 && command[0] == SPI_READ;
+    busy_wait_us_32(infrared ? 5000 : probe_address ? 30 : 2);
     gpio_put(CART_SAVE_CS, false);
     pio_sm_set_enabled(pio, (uint)sm, true);
     absolute_time_t deadline = make_timeout_time_ms(25);
@@ -87,9 +134,7 @@ static bool spi_transfer(const uint8_t *command, size_t prefix_length, const uin
     gpio_set_function(CART_SAVE_MOSI, GPIO_FUNC_SIO);
     gpio_set_function(CART_CLK, GPIO_FUNC_SIO);
     gpio_put(CART_CLK, true);
-#ifdef NDSCART_ENABLE_RESTORE
     if (!keep_reset_released)
-#endif
     {
         gpio_put(CART_RESET, false);
     }
@@ -125,6 +170,10 @@ static const save_profile save_profiles[] = {
     {9, 3, 512u * 1024u},
     {10, 3, 1024u * 1024u},
     {11, 3, 8192u * 1024u},
+    {12, 3, 8192u * 1024u}, /* MX25L6445E with verified 4 KiB erase support */
+    {13, 2, 16u * 1024u}, /* Mirrored SPI EEPROM/FRAM */
+    {14, 3, 8192u * 1024u}, /* M25P64 with 64 KiB sectors */
+    {18, 0, 32u * 1024u}, /* BCM2070B0 Bluetooth cartridge */
 };
 
 static const save_profile *profile_for(uint8_t number) {
@@ -147,11 +196,15 @@ static const save_chip flash_chips[] = {
     {{0x20, 0x40, 0x13}, 9, true},  /* M45PE40 */
     {{0x20, 0x40, 0x14}, 10, true}, /* M45PE80 */
     {{0xc2, 0x20, 0x17}, 11, false}, /* Macronix 64-Mbit NOR */
+    {{0x20, 0x20, 0x17}, 14, false}, /* ST/Numonyx M25P64 */
+    {{0x62, 0x11, 0x00}, 9, true},   /* Sanyo LE25FW403A */
+    {{0x20, 0x80, 0x13}, 9, true},   /* ST M25PE40 */
+    {{0xc2, 0x22, 0x11}, 8, false},  /* Macronix MX25L1021E */
 };
 
-static bool read_memory(const save_profile *profile, uint32_t offset, uint8_t *data,
-                        size_t length, bool bias_up) {
-    uint8_t command[4] = {SPI_READ};
+static size_t memory_command(uint8_t command[4], uint8_t opcode,
+                             const save_profile *profile, uint32_t offset) {
+    command[0] = opcode;
     switch (profile->address_bytes) {
     case 1:
         command[0] |= (offset & 0x100) ? 0x08 : 0;
@@ -167,18 +220,35 @@ static bool read_memory(const save_profile *profile, uint32_t offset, uint8_t *d
         command[3] = (uint8_t)offset;
         break;
     default:
-        return false;
+        return 0;
     }
-    return spi_transfer(command, 1 + profile->address_bytes, NULL, data, length, bias_up);
+    return 1 + profile->address_bytes;
+}
+
+static bool read_memory(const save_profile *profile, uint32_t offset, uint8_t *data,
+                        size_t length, bool bias_up) {
+    uint8_t command[4];
+    size_t command_length = memory_command(command, SPI_READ, profile, offset);
+    return command_length && spi_transfer(command, command_length, NULL, data, length, bias_up);
 }
 
 void cart_save_forget(void) {
     active_profile = 0;
-    infrared = false;
-    page_write_capacity = 0;
+    infrared = bluetooth = false;
+#ifdef NDSCART_ENABLE_RESTORE
+    active_write = NULL;
+    mirror_candidate = false;
+    cart_save_cancel_write();
+#endif
 }
 
-static bool valid_ds_header(const uint8_t header[CART_HEADER_SIZE]) {
+#ifdef NDSCART_ENABLE_RESTORE
+void cart_save_clear_resolution(void) {
+    resolved_profile = 0;
+}
+#endif
+
+static bool valid_cartridge_header(const uint8_t header[CART_HEADER_SIZE]) {
     uint16_t crc = 0xffff;
     for (size_t i = 0; i < 0x15e; ++i) {
         crc ^= header[i];
@@ -186,7 +256,8 @@ static bool valid_ds_header(const uint8_t header[CART_HEADER_SIZE]) {
             crc = (crc >> 1) ^ ((crc & 1) ? 0xa001 : 0);
         }
     }
-    return (header[0x12] == 0 || header[0x12] == 2) && crc == (header[0x15e] | (header[0x15f] << 8));
+    const uint8_t unit = header[0x12];
+    return (unit == 0 || unit == 2 || unit == 3) && crc == (header[0x15e] | (header[0x15f] << 8));
 }
 
 /* Observe how many address bytes elapse before the chip drives MISO.
@@ -194,12 +265,109 @@ static bool valid_ds_header(const uint8_t header[CART_HEADER_SIZE]) {
 static uint8_t observed_address_width(void) {
     const uint8_t opcode = SPI_READ;
     uint8_t up[8], down[8];
-    if (!spi_transfer(&opcode, 1, NULL, up, sizeof up, true) ||
-        !spi_transfer(&opcode, 1, NULL, down, sizeof down, false)) return 0;
+    if (!spi_transfer(&opcode, 1, NULL, down, sizeof down, false) ||
+        !spi_transfer(&opcode, 1, NULL, up, sizeof up, true)) return 0;
     uint8_t width = 0;
     while (width < sizeof up && up[width] == 0xff && down[width] == 0) ++width;
     if (width < 1 || width > 3 || memcmp(up + width, down + width, sizeof up - width)) return 0;
     return width;
+}
+
+#ifdef NDSCART_ENABLE_RESTORE
+/* MX25L6445E reports its 64-Mbit density and 4-KiB erase opcode in the SFDP basic table. */
+static bool supports_nor_restore(void) {
+    uint8_t header[16], basic[36], security;
+    const uint8_t read_sfdp[] = {0x5a, 0, 0, 0, 0};
+    if (!spi_transfer(read_sfdp, sizeof read_sfdp, NULL, header, sizeof header, true) ||
+        memcmp(header, "SFDP", 4) || header[5] != 1 || header[8] != 0 || header[10] != 1 || header[11] < 9) {
+        return false;
+    }
+    const uint8_t read_basic[] = {0x5a, header[14], header[13], header[12], 0};
+    const uint8_t density[] = {0xff, 0xff, 0xff, 0x03};
+    if (!spi_transfer(read_basic, sizeof read_basic, NULL, basic, sizeof basic, true) ||
+        memcmp(basic + 4, density, sizeof density) || !exchange(0x2b, 0, &security, 1, true) ||
+        (security & 0xf0)) return false; /* Individual protection or previous erase/program error. */
+    for (size_t i = 28; i < 36; i += 2) {
+        if (basic[i] == 12 && basic[i + 1] == MX25_SECTOR_ERASE) return true;
+    }
+    return false;
+}
+#endif
+
+/* BCM2070B0 AUXSPI framing and the Texas save window are documented by PTSM.
+ * IRQ is active-low, and GPIO edge latches let us observe short pulses. */
+enum { BT_READ_FLASH = 0xfc4d, BT_WRITE_FLASH = 0xfc4c, BT_REPLY_HEADER = 7, BT_MAX_READ = 251 };
+static const uint32_t bt_save_base = UINT32_C(0xff00d000);
+
+static bool bt_wait_irq(void) {
+    const uint32_t edge = (uint32_t)GPIO_IRQ_EDGE_FALL << (4 * (CART_IRQ % 8));
+    const absolute_time_t deadline = make_timeout_time_ms(200);
+    while (!time_reached(deadline)) {
+        if (io_bank0_hw->intr[CART_IRQ / 8] & edge) return true;
+        tight_loop_contents();
+    }
+    return false;
+}
+
+static void bt_begin(void) {
+    gpio_init(CART_IRQ);
+    gpio_pull_up(CART_IRQ);
+    cart_controls_init();
+    keep_reset_released = true;
+    gpio_put(CART_RESET, true);
+    sleep_ms(20);
+}
+
+static void bt_end(void) {
+    keep_reset_released = false;
+    gpio_put(CART_RESET, false);
+    gpio_disable_pulls(CART_IRQ);
+}
+
+static bool bt_exchange(uint16_t opcode, const uint8_t *request, size_t request_size,
+                        uint8_t *output, size_t length) {
+    const uint8_t init[] = {0xff};
+    const uint8_t send[] = {1, 0, request_size >> 8, request_size};
+    const uint8_t receive[] = {2, 0};
+    uint8_t reply[2 + BT_REPLY_HEADER + BT_MAX_READ];
+    if (length > BT_MAX_READ) return false;
+    gpio_acknowledge_irq(CART_IRQ, GPIO_IRQ_EDGE_FALL);
+    if (!spi_transfer(init, sizeof init, NULL, NULL, 0, true) || !bt_wait_irq()) return false;
+    gpio_acknowledge_irq(CART_IRQ, GPIO_IRQ_EDGE_FALL);
+    if (!spi_transfer(send, sizeof send, request, NULL, request_size, true) || !bt_wait_irq()) return false;
+    const uint16_t expected = BT_REPLY_HEADER + length;
+    if (!spi_transfer(receive, sizeof receive, NULL, reply, expected + 2, true) ||
+        ((reply[0] << 8) | reply[1]) != expected ||
+        reply[2] != 4 || reply[3] != 0x0e || reply[4] != 4 + length ||
+        reply[6] != (uint8_t)opcode || reply[7] != (opcode >> 8) || reply[8] != 0) return false;
+    if (length) memcpy(output, reply + 2 + BT_REPLY_HEADER, length);
+    return true;
+}
+
+static bool bt_read(uint32_t offset, uint8_t *out, size_t length) {
+    while (length) {
+        uint8_t count = length > BT_MAX_READ ? BT_MAX_READ : length;
+        const uint32_t addr = bt_save_base + offset;
+        const uint8_t request[] = {1, BT_READ_FLASH & 0xff, BT_READ_FLASH >> 8, 5,
+                                   addr, addr >> 8, addr >> 16, addr >> 24, count};
+        if (!bt_exchange(BT_READ_FLASH, request, sizeof request, out, count)) return false;
+        offset += count;
+        out += count;
+        length -= count;
+    }
+    return true;
+}
+
+static bool bt_known_header(const uint8_t header[CART_HEADER_SIZE]) {
+    static const struct { char region; char title[2]; } regions[] = {
+        {'J', {'J', 'P'}}, {'I', {'I', 'T'}}, {'P', {'U', 'K'}},
+        {'S', {'S', 'P'}}, {'D', {'G', 'E'}}, {'F', {'F', 'R'}},
+    };
+    if (memcmp(header, "TEXAS", 5) || memcmp(header + 0x0c, "UZP", 3)) return false;
+    for (size_t i = 0; i < count_of(regions); ++i) {
+        if (header[0x0f] == regions[i].region && !memcmp(header + 5, regions[i].title, 2)) return true;
+    }
+    return false;
 }
 
 enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CART_SAVE_EVIDENCE]) {
@@ -208,8 +376,43 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
     if (requested_profile && !requested) return NDSC_INVALID;
     uint8_t header[CART_HEADER_SIZE];
     uint8_t rom_id[CART_ID_SIZE];
-    if (!cart_read_header(header) || !cart_read_id(rom_id)) return NDSC_BUS_ERROR;
-    if (!valid_ds_header(header) || (rom_id[3] & 0x18) ||
+    if (!cart_read_header(header) || !cart_read_id(rom_id)) {
+#ifdef NDSCART_ENABLE_RESTORE
+        cart_save_clear_resolution();
+#endif
+        return NDSC_BUS_ERROR;
+    }
+#ifdef NDSCART_ENABLE_RESTORE
+    if (resolved_profile && (memcmp(resolved_header, header, sizeof header) ||
+                             memcmp(resolved_id, rom_id, sizeof rom_id))) cart_save_clear_resolution();
+#endif
+#ifdef NDSCART_ENABLE_ROM
+    if ((rom_id[3] & 0x18) == 8 && valid_cartridge_header(header)) {
+        uint32_t id = (uint32_t)rom_id[0] | ((uint32_t)rom_id[1] << 8) |
+                      ((uint32_t)rom_id[2] << 16) | ((uint32_t)rom_id[3] << 24);
+        uint32_t rom_end, save_base, save_size;
+        const uint8_t nand = cart_rom_nand_profile(header, id, &rom_end, &save_base, &save_size);
+        if (!nand) return NDSC_UNSUPPORTED_CART;
+        memset(evidence, 0, CART_SAVE_EVIDENCE);
+        memcpy(evidence + 1, rom_id, 3);
+        memcpy(evidence + 5, rom_id, 3);
+        evidence[8] = nand;
+        return NDSC_OK;
+    }
+#endif
+    if (valid_cartridge_header(header) && !(rom_id[3] & 0x18) && bt_known_header(header)) {
+        uint8_t sample[4];
+        bluetooth = true;
+        bt_begin();
+        bool read = bt_read(0, sample, sizeof sample);
+        bt_end();
+        if (!read) return NDSC_BUS_ERROR;
+        memset(evidence, 0, CART_SAVE_EVIDENCE);
+        evidence[8] = active_profile = 18;
+        return NDSC_OK;
+    }
+    if (!valid_cartridge_header(header) || (rom_id[3] & 0x18) ||
+        (header[0x12] == 3 && !(rom_id[3] & 0x40)) ||
         (header[0x0c] == 'I' && !(rom_id[2] & 1)) || !memcmp(header + 0x0c, "UZP", 3)) {
         return NDSC_UNSUPPORTED_CART;
     }
@@ -225,7 +428,9 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
         memcpy(sample + 1, ids[i], 3);
     }
     evidence[8] = 0;
-    if (evidence[0] != evidence[4] || (evidence[0] & 3)) return NDSC_OK;
+    const bool explorers_of_sky = !infrared && !memcmp(header + 0x0c, "C2S", 3);
+    if (evidence[0] != evidence[4] ||
+        ((evidence[0] & 3) && !(explorers_of_sky && evidence[0] == 2))) return NDSC_OK;
 
     const bool stable_id = !memcmp(ids[0], ids[1], 3);
     const uint8_t absent_up[] = {0xff, 0xff, 0xff};
@@ -236,9 +441,24 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
             const save_chip *chip = &flash_chips[i];
             if (!memcmp(ids[0], chip->id, 3)) {
                 active_profile = chip->profile;
-                if (!infrared && chip->page_write && evidence[0] == 0) {
-                    page_write_capacity = profile_for(chip->profile)->capacity;
+#ifdef NDSCART_ENABLE_RESTORE
+                if (chip->page_write && evidence[0] == flash_write.ready_status) {
+                    active_write = &flash_write;
                 }
+                if (chip->profile == 11 && !infrared && evidence[0] == 0 &&
+                    !memcmp(header + 0x0c, "VAA", 3) && supports_nor_restore()) {
+                    active_profile = 12;
+                    active_write = &mx25l6445e_write;
+                }
+                if (chip->profile == 14 && !infrared && evidence[0] == 0 &&
+                    !memcmp(header + 0x0c, "VAA", 3)) {
+                    active_write = &m25p64_write;
+                }
+                if (chip->id[0] == 0xc2 && chip->id[1] == 0x22 && chip->id[2] == 0x11 &&
+                    evidence[0] == mx25l1021e_write.ready_status) {
+                    active_write = &mx25l1021e_write;
+                }
+#endif
                 break;
             }
         }
@@ -247,11 +467,41 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
             !memcmp(ids[0], fram_manufacturer, sizeof fram_manufacturer) &&
             ids[0][7] == 0x22 && (ids[0][8] == 0x08 || ids[0][8] == 0x48)) {
             active_profile = 7;
+#ifdef NDSCART_ENABLE_RESTORE
+            if (evidence[0] == fram_write.ready_status) active_write = &fram_write;
+#endif
             for (unsigned i = 0; i < 2; ++i) memcpy(evidence + i * 4 + 1, ids[i] + 6, 3);
         }
     }
     uint8_t width = active_profile ? 0 : observed_address_width();
-    if (width == 1 && floating_id && (evidence[0] & 0xf0) == 0xf0) active_profile = 2;
+    if (explorers_of_sky && width == 3 && floating_id && (evidence[0] == 0 || evidence[0] == 2)) {
+        active_profile = 5;
+#ifdef NDSCART_ENABLE_RESTORE
+        active_write = &mirrored_write;
+#endif
+        evidence[8] = active_profile;
+        return NDSC_OK;
+    }
+#ifdef NDSCART_ENABLE_RESTORE
+    mirror_candidate = width == 2 && floating_id && evidence[0] == 0;
+    if (mirror_candidate && resolved_profile && !requested_profile) {
+        active_profile = resolved_profile | CART_SAVE_RESOLVED;
+        active_write = &mirrored_write;
+        evidence[8] = active_profile;
+        return NDSC_OK;
+    }
+    if (mirror_candidate && !requested_profile) evidence[8] = CART_SAVE_RESOLVED;
+    if (mirror_candidate && requested_profile == 4) {
+        memcpy(resolved_header, header, sizeof header);
+        memcpy(resolved_id, rom_id, sizeof rom_id);
+    }
+#endif
+    if (width == 1 && floating_id && (evidence[0] & 0xf0) == 0xf0) {
+        active_profile = 2;
+#ifdef NDSCART_ENABLE_RESTORE
+        if (evidence[0] == small_eeprom_write.ready_status) active_write = &small_eeprom_write;
+#endif
+    }
     if (active_profile) {
         evidence[8] = active_profile;
         return NDSC_OK;
@@ -275,9 +525,15 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
 
 enum ndsc_status cart_save_read(uint8_t profile, uint32_t offset, uint8_t out[CART_HEADER_SIZE]) {
     if (profile != active_profile) return NDSC_LOCKED;
-    const save_profile *geometry = profile_for(profile & ~CART_SAVE_EXPERIMENTAL);
+    const save_profile *geometry = profile_for(profile & ~(CART_SAVE_EXPERIMENTAL | CART_SAVE_RESOLVED));
     if (!geometry || (offset & (CART_HEADER_SIZE - 1)) ||
         offset > geometry->capacity - CART_HEADER_SIZE) return NDSC_INVALID;
+    if (bluetooth && profile == 18) {
+        bt_begin();
+        bool read = bt_read(offset, out, CART_HEADER_SIZE);
+        bt_end();
+        return read ? NDSC_OK : NDSC_BUS_ERROR;
+    }
     if (geometry->address_bytes == 1) {
         return read_memory(geometry, offset, out, 256, true) &&
                read_memory(geometry, offset + 256, out + 256, 256, true) ? NDSC_OK : NDSC_BUS_ERROR;
@@ -286,32 +542,35 @@ enum ndsc_status cart_save_read(uint8_t profile, uint32_t offset, uint8_t out[CA
 }
 
 #ifdef NDSCART_ENABLE_RESTORE
-enum { SPI_WRITE_ENABLE = 0x06, SPI_WRITE_DISABLE = 0x04, SPI_PAGE_WRITE = 0x0A,
-       LE25_READY = 0, LE25_BUSY = 1, LE25_WRITE_ENABLED = 2 };
+enum { SPI_WRITE_ENABLE = 0x06, SPI_WRITE_DISABLE = 0x04, SPI_BUSY = 1, SPI_WRITE_ENABLED = 2 };
 
-static enum ndsc_status write_page(uint32_t offset, const uint8_t page[CART_SAVE_PAGE_SIZE]) {
+static enum ndsc_status write_chunk(const save_profile *profile, const write_geometry *geometry,
+                                    uint32_t offset, const uint8_t *page) {
+    const size_t length = geometry->chunk_size;
+    const uint8_t ready = geometry->ready_status;
     uint8_t actual[CART_SAVE_PAGE_SIZE];
     uint8_t status;
     if (!exchange(SPI_READ_STATUS, 0, &status, 1, true) ||
-        !exchange(SPI_READ, offset, actual, sizeof actual, true)) {
+        !read_memory(profile, offset, actual, length, true)) {
         return NDSC_BUS_ERROR;
     }
-    if (status != LE25_READY) {
+    if (status != ready) {
         return NDSC_RESTORE_FLASH_STATUS;
     }
-    if (!memcmp(page, actual, sizeof actual)) {
+    if (!memcmp(page, actual, length)) {
         return NDSC_OK;
     }
     if (!exchange(SPI_WRITE_ENABLE, 0, NULL, 0, true) ||
         !exchange(SPI_READ_STATUS, 0, &status, 1, true)) {
         return NDSC_BUS_ERROR;
     }
-    if (status != LE25_WRITE_ENABLED) {
+    if (status != (ready | SPI_WRITE_ENABLED)) {
         return NDSC_RESTORE_FLASH_STATUS;
     }
 
-    const uint8_t command[] = {SPI_PAGE_WRITE, offset >> 16, offset >> 8, offset};
-    if (!spi_transfer(command, sizeof command, page, NULL, CART_SAVE_PAGE_SIZE, true)) {
+    uint8_t command[4];
+    size_t command_length = memory_command(command, geometry->opcode, profile, offset);
+    if (!command_length || !spi_transfer(command, command_length, page, NULL, length, true)) {
         return NDSC_BUS_ERROR;
     }
     absolute_time_t deadline = make_timeout_time_ms(350);
@@ -320,34 +579,192 @@ static enum ndsc_status write_page(uint32_t offset, const uint8_t page[CART_SAVE
         if (!exchange(SPI_READ_STATUS, 0, &status, 1, true)) {
             return NDSC_BUS_ERROR;
         }
-        if (!(status & LE25_BUSY)) {
-            if (status != LE25_READY) {
+        if (!(status & SPI_BUSY)) {
+            if (status != ready) {
                 return NDSC_RESTORE_FLASH_STATUS;
             }
-            if (!exchange(SPI_READ, offset, actual, sizeof actual, true)) {
+            if (!read_memory(profile, offset, actual, length, true)) {
                 return NDSC_BUS_ERROR;
             }
-            return memcmp(page, actual, sizeof actual) ? NDSC_RESTORE_READBACK : NDSC_OK;
+            return memcmp(page, actual, length) ? NDSC_RESTORE_READBACK : NDSC_OK;
         }
     } while (!time_reached(deadline));
     return NDSC_RESTORE_FLASH_STATUS;
 }
 
+/* Each USB write request carries one page. Start a sector on its first page
+ * and touch flash only after the complete sector has been received. */
+static enum ndsc_status write_nor_sector_page(const save_profile *profile, const write_geometry *geometry,
+                                              uint32_t offset, const uint8_t page[CART_SAVE_PAGE_SIZE]) {
+    const size_t sector_size = geometry->sector_size;
+    if (!nor_sector_received) {
+        if (offset % sector_size) return NDSC_INVALID;
+        nor_sector_base = offset;
+    }
+    if (offset != nor_sector_base + nor_sector_received) return NDSC_INVALID;
+    memcpy(nor_sector + nor_sector_received, page, CART_SAVE_PAGE_SIZE);
+    nor_sector_received += CART_SAVE_PAGE_SIZE;
+    if (nor_sector_received < sector_size) return NDSC_OK;
+    cart_save_cancel_write();
+
+    bool erase = false;
+    uint8_t current[CART_SAVE_PAGE_SIZE];
+    for (size_t pos = 0; pos < sector_size && !erase; pos += sizeof current) {
+        if (!read_memory(profile, nor_sector_base + pos, current, sizeof current, true)) return NDSC_BUS_ERROR;
+        for (size_t i = 0; i < sizeof current; ++i) {
+            if ((current[i] & nor_sector[pos + i]) != nor_sector[pos + i]) {
+                erase = true;
+                break;
+            }
+        }
+    }
+    if (erase) {
+        uint8_t status, security = 0;
+        if (!exchange(SPI_READ_STATUS, 0, &status, 1, true) ||
+            (geometry->security_register && !exchange(0x2b, 0, &security, 1, true))) {
+            return NDSC_BUS_ERROR;
+        }
+        if (status || (security & 0xf0)) return NDSC_RESTORE_FLASH_STATUS;
+        if (!exchange(SPI_WRITE_ENABLE, 0, NULL, 0, true) || !exchange(SPI_READ_STATUS, 0, &status, 1, true)) {
+            return NDSC_BUS_ERROR;
+        }
+        if (status != SPI_WRITE_ENABLED) return NDSC_RESTORE_FLASH_STATUS;
+        uint8_t command[4];
+        size_t length = memory_command(command, geometry->erase_opcode, profile, nor_sector_base);
+        if (!spi_transfer(command, length, NULL, NULL, 0, true)) return NDSC_BUS_ERROR;
+        absolute_time_t deadline = make_timeout_time_ms(geometry->erase_timeout_ms);
+        do {
+            if (time_reached(deadline)) return NDSC_RESTORE_FLASH_STATUS;
+            sleep_us(500);
+            if (!exchange(SPI_READ_STATUS, 0, &status, 1, true)) return NDSC_BUS_ERROR;
+        } while (status & SPI_BUSY);
+        if (geometry->security_register && !exchange(0x2b, 0, &security, 1, true)) return NDSC_BUS_ERROR;
+        if (status || (security & 0xf0)) return NDSC_RESTORE_FLASH_STATUS;
+        for (size_t pos = 0; pos < sector_size; pos += sizeof current) {
+            if (!read_memory(profile, nor_sector_base + pos, current, sizeof current, true)) return NDSC_BUS_ERROR;
+            for (size_t i = 0; i < sizeof current; ++i) {
+                if (current[i] != 0xff) return NDSC_RESTORE_READBACK;
+            }
+        }
+    }
+    for (size_t pos = 0; pos < sector_size; pos += geometry->chunk_size) {
+        enum ndsc_status status = write_chunk(profile, geometry, nor_sector_base + pos, nor_sector + pos);
+        if (status != NDSC_OK) return status;
+    }
+    return NDSC_OK;
+}
+
+bool cart_save_can_resolve(void) {
+    return mirror_candidate && active_profile == (4 | CART_SAVE_EXPERIMENTAL);
+}
+
+/* The browser supplies the original bytes from a verified 64 KiB backup. */
+enum ndsc_status cart_save_resolve(const uint8_t originals[CART_SAVE_MIRROR_BYTES], uint8_t *detected) {
+    if (!cart_save_can_resolve()) return NDSC_LOCKED;
+    static const uint16_t boundaries[] = {0x1fff, 0x3fff, 0x7fff, 0xffff};
+    static const uint8_t profiles[] = {3, 13, 7, 4};
+    const save_profile *profile = profile_for(4);
+    const write_geometry one_byte = {.opcode = 0x02, .chunk_size = 1};
+    enum ndsc_status result = NDSC_OK;
+    *detected = 4;
+    keep_reset_released = true;
+    for (size_t i = 0; i + 1 < count_of(boundaries); ++i) {
+        uint8_t low, high;
+        if (!read_memory(profile, boundaries[i], &low, 1, true) ||
+            !read_memory(profile, boundaries[i + 1], &high, 1, true)) {
+            result = NDSC_BUS_ERROR;
+            break;
+        }
+        if (low != originals[i] || high != originals[i + 1]) {
+            result = NDSC_RESTORE_READBACK;
+            break;
+        }
+        /* Different contents exclude aliasing without writing. */
+        if (low != high) continue;
+        const uint8_t test = (uint8_t)~low;
+        result = write_chunk(profile, &one_byte, boundaries[i], &test);
+        if (result != NDSC_OK) break;
+        bool sampled = read_memory(profile, boundaries[i + 1], &high, 1, true);
+        result = write_chunk(profile, &one_byte, boundaries[i], &low);
+        if (result != NDSC_OK) break;
+        uint8_t after;
+        if (!sampled || !read_memory(profile, boundaries[i + 1], &after, 1, true)) {
+            result = NDSC_BUS_ERROR;
+            break;
+        }
+        if (after != low || (high != low && high != test)) {
+            result = NDSC_RESTORE_READBACK;
+            break;
+        }
+        if (high == test) {
+            *detected = profiles[i];
+            break;
+        }
+    }
+    keep_reset_released = false;
+    gpio_put(CART_RESET, false);
+    if (result == NDSC_OK) resolved_profile = *detected;
+    else cart_save_clear_resolution();
+    return result;
+}
+
+static enum ndsc_status bt_write_page(uint32_t offset, const uint8_t page[CART_SAVE_PAGE_SIZE]) {
+    enum { BT_WRITE_CHUNK = 128 };
+    uint8_t actual[CART_SAVE_PAGE_SIZE];
+    bt_begin();
+    enum ndsc_status result = NDSC_BUS_ERROR;
+    if (!bt_read(offset, actual, sizeof actual)) goto done;
+    for (size_t i = 0; i < CART_SAVE_PAGE_SIZE; i += BT_WRITE_CHUNK) {
+        if (!memcmp(actual + i, page + i, BT_WRITE_CHUNK)) continue;
+        const uint32_t addr = bt_save_base + offset + i;
+        uint8_t request[8 + BT_WRITE_CHUNK] = {
+            1, BT_WRITE_FLASH & 0xff, BT_WRITE_FLASH >> 8, BT_WRITE_CHUNK,
+            addr, addr >> 8, addr >> 16, addr >> 24,
+        };
+        memcpy(request + 8, page + i, BT_WRITE_CHUNK);
+        if (!bt_exchange(BT_WRITE_FLASH, request, sizeof request, NULL, 0)) goto done;
+    }
+    if (!bt_read(offset, actual, sizeof actual)) goto done;
+    result = memcmp(page, actual, sizeof actual) ? NDSC_RESTORE_READBACK : NDSC_OK;
+done:
+    bt_end();
+    return result;
+}
+
 bool cart_save_can_restore(void) {
-    return page_write_capacity != 0;
+    return active_write != NULL || (bluetooth && active_profile == 18);
 }
 
 enum ndsc_status cart_save_write_page(uint32_t offset,
                                           const uint8_t page[CART_SAVE_PAGE_SIZE]) {
-    if (!cart_save_can_restore()) return NDSC_LOCKED;
-    if ((offset & (CART_SAVE_PAGE_SIZE - 1)) || offset > page_write_capacity - CART_SAVE_PAGE_SIZE) {
+    const write_geometry *geometry = active_write;
+    const save_profile *profile = profile_for(active_profile & ~CART_SAVE_RESOLVED);
+    if ((!geometry && !bluetooth) || !profile) return NDSC_LOCKED;
+    if ((offset & (CART_SAVE_PAGE_SIZE - 1)) || offset > profile->capacity - CART_SAVE_PAGE_SIZE) {
         return NDSC_INVALID;
     }
+    if (bluetooth && active_profile == 18) return bt_write_page(offset, page);
     keep_reset_released = true;
-    enum ndsc_status result = write_page(offset, page);
+    enum ndsc_status result = NDSC_OK;
+    if (profile->number == 5) {
+        uint8_t status;
+        if (!exchange(SPI_READ_STATUS, 0, &status, 1, true) ||
+            (status == SPI_WRITE_ENABLED && !exchange(SPI_WRITE_DISABLE, 0, NULL, 0, true))) {
+            result = NDSC_BUS_ERROR;
+        }
+    }
+    if (result == NDSC_OK && geometry->sector_size) {
+        result = write_nor_sector_page(profile, geometry, offset, page);
+    } else if (result == NDSC_OK) {
+        for (size_t pos = 0; pos < CART_SAVE_PAGE_SIZE; pos += geometry->chunk_size) {
+            result = write_chunk(profile, geometry, offset + pos, page + pos);
+            if (result != NDSC_OK) break;
+        }
+    }
     if (result != NDSC_OK) {
         uint8_t status;
-        if (exchange(SPI_READ_STATUS, 0, &status, 1, true) && status == LE25_WRITE_ENABLED) {
+        if (exchange(SPI_READ_STATUS, 0, &status, 1, true) &&
+            status == (geometry->ready_status | SPI_WRITE_ENABLED)) {
             exchange(SPI_WRITE_DISABLE, 0, NULL, 0, true);
         }
     }

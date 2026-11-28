@@ -20,6 +20,15 @@ static uint32_t *prefetched_data = rom_buffers[1];
 static uint32_t cached_size, prefetched_size;
 static uint32_t next_offset;
 static uint32_t rom_length;
+static uint32_t nand_rom_end, nand_save_base, nand_save_size;
+static uint32_t nand_window = UINT32_MAX;
+static bool twl_session;
+#ifdef NDSCART_ENABLE_RESTORE
+enum { NAND_WRITE_SIZE = 2048, NAND_USB_PAGE_SIZE = 256 };
+static uint8_t nand_write_buffer[NAND_WRITE_SIZE];
+static uint32_t nand_write_offset;
+static size_t nand_write_received;
+#endif
 static uint32_t data_clock;
 static uint32_t data_gap;
 static uint64_t seed_x, seed_y;
@@ -27,6 +36,35 @@ static uint64_t seed_x, seed_y;
 static uint32_t read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
+}
+
+/* Retail DS NAND layouts and Japanese Jam with the Band fallback follow
+ * GodMode9i's read_card.c. Confine transfers to the logical save size it exports. */
+uint8_t cart_rom_nand_profile(const uint8_t header[CART_HEADER_SIZE], uint32_t chip_id,
+                              uint32_t *rom_end, uint32_t *save_base, uint32_t *save_size) {
+    if ((chip_id & 0x18ffffffu & ~0x00010000u) != 0x08007fecu) return 0;
+    uint8_t profile;
+    uint32_t size;
+    if (!memcmp(header + 0x0c, "UXB", 3)) { profile = 15; size = 8u << 20; }
+    else if (!memcmp(header + 0x0c, "UOR", 3)) { profile = 16; size = 16u << 20; }
+    else if (!memcmp(header + 0x0c, "USK", 3)) { profile = 17; size = 64u << 20; }
+    else if (!memcmp(header + 0x0c, "UGDA01", 6) && !memcmp(header, "NGSERVER", 8) &&
+             header[0x1e] == 0 && chip_id == 0x88007fecu) { profile = 19; size = 128u << 20; }
+    else return 0;
+    const bool dsi = header[0x12] == 2 || header[0x12] == 3;
+    if ((profile == 17) != dsi || (dsi && !(chip_id & 0x40000000u))) return 0;
+    const uint32_t unit = dsi ? 0x80000 : 0x20000;
+    const uint32_t fields = read_le32(header + 0x94);
+    const uint32_t end_blocks = fields & 0xffff, base_blocks = fields >> 16;
+    if (end_blocks > 0x08000000u / unit || base_blocks > 0x08000000u / unit) return 0;
+    uint32_t end = end_blocks * unit, base = base_blocks * unit;
+    if (!fields && !memcmp(header + 0x0c, "UXBJ", 4)) end = base = 0x07200000u;
+    if (end < MAIN_START || read_le32(header + 0x80) > end || end > base) return 0;
+    if (profile == 19 ? base >= 0x07a00000u : base > 0x07a00000u - size) return 0;
+    *rom_end = end;
+    *save_base = base;
+    *save_size = size;
+    return profile;
 }
 
 static uint64_t reverse_seed(uint64_t seed) {
@@ -74,6 +112,12 @@ void cart_rom_end(void) {
     cart_bus_close();
     seed_x = seed_y = 0;
     rom_length = next_offset = cached_size = prefetched_size = twl_secure_start = 0;
+    nand_rom_end = nand_save_base = nand_save_size = 0;
+    nand_window = UINT32_MAX;
+    twl_session = false;
+#ifdef NDSCART_ENABLE_RESTORE
+    cart_rom_nand_cancel_write();
+#endif
 }
 
 static bool main_read(uint8_t command[8], uint32_t bytes, uint32_t *destination) {
@@ -179,17 +223,18 @@ static enum ndsc_status start(const uint8_t *payload, size_t size) {
         return NDSC_BUS_ERROR;
     }
 
-    const bool enhanced = header[0x12] == 2;
+    const bool enhanced = header[0x12] == 2 || header[0x12] == 3;
     const unsigned id_capacity = chip_id >> 8 & 0xff;
     const unsigned manufacturer = chip_id & 0xff;
     const uint32_t chip_size = id_capacity >= 0xfe ? (256u - id_capacity) << 28 :
                                id_capacity <= 0x7f ? (id_capacity + 1u) << 20 : 0;
     uint32_t nominal = header[0x14] <= 12 ? (128u * 1024u) << header[0x14] : 0;
     uint32_t control = read_le32(header + 0x60);
+    const bool nand = cart_rom_nand_profile(header, chip_id, &nand_rom_end, &nand_save_base, &nand_save_size) != 0;
     if (memcmp(header + 0x0c, payload, 4) || (header[0x12] != 0 && !enhanced) ||
         crc16(header, 0x15e) != (header[0x15e] | header[0x15f] << 8) ||
-        chip_id & 0x18000000u || (enhanced && !(chip_id & 0x40000000u)) ||
-        (manufacturer != 0xc2 && manufacturer != 0x80) ||
+        (chip_id & 0x10000000u) || ((chip_id & 0x08000000u) && !nand) || (enhanced && !(chip_id & 0x40000000u)) ||
+        (manufacturer != 0xc2 && manufacturer != 0x80 && manufacturer != 0xae && !nand) ||
         !nominal || nominal != chip_size || (control & 0x50402000u) != 0x00402000u) {
         return NDSC_UNSUPPORTED_CART;
     }
@@ -209,7 +254,7 @@ static enum ndsc_status start(const uint8_t *payload, size_t size) {
         uint32_t used = read_le32(header + 0x210);
         if (!enhanced || (header[0x1bf] & 0x80) || (header[0x1c] & 4) ||
             arm9i < length || arm9i > nominal - sizeof twl_secure_area ||
-            arm9i % CART_HEADER_SIZE || used < arm9i + sizeof twl_secure_area || used > nominal) {
+            arm9i % CART_HEADER_SIZE || used < arm9i + sizeof twl_secure_area || used > nominal || (nand && used > nand_rom_end)) {
             return NDSC_UNSUPPORTED_CART;
         }
         /* Hardware reset selects a fresh KEY1 session for the DSi area. */
@@ -220,6 +265,7 @@ static enum ndsc_status start(const uint8_t *payload, size_t size) {
         status = secure_phase(payload + CART_ROM_BEGIN_SIZE, header, chip_id, twl_secure_area);
         if (status != NDSC_OK) return status;
         twl_secure_start = arm9i;
+        twl_session = true;
         length = nominal;
     }
     rom_length = length;
@@ -257,8 +303,113 @@ static bool read_data(uint32_t offset, uint32_t *destination) {
     return true;
 }
 
+enum ndsc_status cart_rom_nand_read(uint32_t offset, uint32_t block[CART_HEADER_SIZE / 4]) {
+    if (!cart_rom_open() || !nand_save_size) return NDSC_LOCKED;
+    if ((nand_save_size == (64u << 20) && !twl_session)) return NDSC_LOCKED;
+    if ((offset % CART_HEADER_SIZE) || offset > nand_save_size - CART_HEADER_SIZE) return NDSC_INVALID;
+    const uint32_t absolute = nand_save_base + offset;
+    /* DS Guide uses a 128 MiB logical dump. The physical NAND ends at 128 MiB. */
+    if (absolute >= 0x08000000u) {
+        memset(block, 0xff, CART_HEADER_SIZE);
+        return NDSC_OK;
+    }
+    const uint32_t window = absolute & ~UINT32_C(0x1ffff);
+    if (window != nand_window) {
+        uint8_t rom_mode[8] = {0x8b};
+        uint8_t rw_mode[8] = {0xb2, window >> 24, window >> 16, window >> 8, window};
+        if ((nand_window != UINT32_MAX && !main_read(rom_mode, 0, NULL)) ||
+            !main_read(rw_mode, 0, NULL)) goto bus_error;
+        uint8_t status_command[8] = {0xd6};
+        uint32_t status;
+        if (!main_read(status_command, 4, &status) || status != 0x20202020u) goto bus_error;
+        nand_window = window;
+    }
+    if (read_data(absolute, block)) return NDSC_OK;
+bus_error:
+    cart_rom_end();
+    return NDSC_BUS_ERROR;
+}
+
+#ifdef NDSCART_ENABLE_RESTORE
+bool cart_rom_nand_can_restore(void) {
+    return cart_rom_open() && nand_save_size && nand_save_size != (128u << 20) &&
+           (nand_save_size != (64u << 20) || twl_session);
+}
+
+void cart_rom_nand_cancel_write(void) {
+    nand_write_received = 0;
+}
+
+static bool nand_command(uint8_t opcode, uint32_t address, uint32_t bytes, uint32_t *destination) {
+    uint8_t command[8] = {opcode, address >> 24, address >> 16, address >> 8, address};
+    return main_read(command, bytes, destination);
+}
+
+enum ndsc_status cart_rom_nand_write_page(uint32_t offset, const uint8_t page[NAND_USB_PAGE_SIZE]) {
+    if (!cart_rom_nand_can_restore()) return NDSC_LOCKED;
+    /* Jam with the Band reserves the last 128 KiB for read-only system data. */
+    const uint32_t writable_size = nand_save_size == (8u << 20) ? nand_save_size - 0x20000 : nand_save_size;
+    if (offset % NAND_USB_PAGE_SIZE || offset > writable_size - NAND_USB_PAGE_SIZE) return NDSC_INVALID;
+    if (!nand_write_received) {
+        if (offset % NAND_WRITE_SIZE || offset > writable_size - NAND_WRITE_SIZE) return NDSC_INVALID;
+        nand_write_offset = offset;
+    }
+    if (offset != nand_write_offset + nand_write_received) return NDSC_INVALID;
+    memcpy(nand_write_buffer + nand_write_received, page, NAND_USB_PAGE_SIZE);
+    nand_write_received += NAND_USB_PAGE_SIZE;
+    if (nand_write_received < NAND_WRITE_SIZE) return NDSC_OK;
+    cart_rom_nand_cancel_write();
+
+    uint32_t actual[CART_HEADER_SIZE / 4];
+    bool changed = false;
+    for (size_t i = 0; i < NAND_WRITE_SIZE; i += CART_HEADER_SIZE) {
+        enum ndsc_status result = cart_rom_nand_read(nand_write_offset + i, actual);
+        if (result != NDSC_OK) return result;
+        if (memcmp((const void *)actual, nand_write_buffer + i, CART_HEADER_SIZE)) changed = true;
+    }
+    if (!changed) return NDSC_OK;
+
+    uint32_t status;
+    if (!nand_command(0x85, 0, 0, NULL) || !nand_command(0xd6, 0, 4, &status)) goto bus_error;
+    if (status != 0x30303030u) goto status_error;
+    const uint32_t absolute = nand_save_base + nand_write_offset;
+    for (size_t i = 0; i < NAND_WRITE_SIZE; i += CART_HEADER_SIZE) {
+        uint8_t command[8] = {0x81, absolute >> 24, absolute >> 16, absolute >> 8, absolute};
+        uint8_t data[CART_HEADER_SIZE];
+        memcpy(data, nand_write_buffer + i, sizeof data);
+        key2(command, sizeof command);
+        key2(data, sizeof data);
+        if (!cart_bus_write_page(command, data_clock, data_gap, data)) goto bus_error;
+    }
+    if (!nand_command(0x82, 0, 0, NULL)) goto bus_error;
+    const absolute_time_t deadline = make_timeout_time_ms(1000);
+    do {
+        if (time_reached(deadline)) goto status_error;
+        if (!nand_command(0xd6, 0, 4, &status)) goto bus_error;
+        if ((status & 0x80808080u) != 0) goto status_error;
+        if (!(status & 0x20)) sleep_us(500);
+    } while (!(status & 0x20));
+    if (status != 0x20202020u) goto status_error;
+    if (!nand_command(0x84, 0, 0, NULL)) goto bus_error;
+
+    for (size_t i = 0; i < NAND_WRITE_SIZE; i += CART_HEADER_SIZE) {
+        enum ndsc_status result = cart_rom_nand_read(nand_write_offset + i, actual);
+        if (result != NDSC_OK) return result;
+        if (memcmp((const void *)actual, nand_write_buffer + i, CART_HEADER_SIZE)) return NDSC_RESTORE_READBACK;
+    }
+    return NDSC_OK;
+
+status_error:
+    cart_rom_end();
+    return NDSC_RESTORE_FLASH_STATUS;
+bus_error:
+    cart_rom_end();
+    return NDSC_BUS_ERROR;
+}
+#endif
+
 enum ndsc_status cart_rom_banner(uint8_t page, uint8_t data[CART_HEADER_SIZE]) {
-    if (!cart_rom_open()) {
+    if (!cart_rom_open() || nand_window != UINT32_MAX) {
         return NDSC_LOCKED;
     }
     const uint8_t *header = (const uint8_t *)header_area;
@@ -289,6 +440,8 @@ static enum ndsc_status read_range(uint32_t offset, uint32_t size, uint8_t *data
             memcpy(data, secure_area + offset - SECURE_START, step);
         } else if (twl_secure_start && offset >= twl_secure_start && offset - twl_secure_start < sizeof twl_secure_area) {
             memcpy(data, twl_secure_area + offset - twl_secure_start, step);
+        } else if (nand_rom_end && offset >= nand_rom_end) {
+            memset(data, 0xff, step);
         } else {
             if (!read_data(offset, (uint32_t *)data)) return NDSC_BUS_ERROR;
         }
@@ -300,7 +453,7 @@ static enum ndsc_status read_range(uint32_t offset, uint32_t size, uint8_t *data
 }
 
 enum ndsc_status cart_rom_read(uint32_t offset, uint32_t size, const uint8_t **data) {
-    if (!cart_rom_open()) return NDSC_LOCKED;
+    if (!cart_rom_open() || nand_window != UINT32_MAX) return NDSC_LOCKED;
     if (!size || size > CART_ROM_BATCH_BYTES || (size & (CART_HEADER_SIZE - 1u)) ||
         (offset & (CART_HEADER_SIZE - 1u)) || size > rom_length || offset > rom_length - size) {
         return NDSC_INVALID;

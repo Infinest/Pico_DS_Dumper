@@ -17,6 +17,7 @@ _Static_assert(CART_ROM_CS == CART_CLK + 1, "PIO side-set requires consecutive C
 #define CTRL_MASK (IDLE_HIGH_MASK | (1u << CART_RESET))
 
 _Static_assert((DATA_MASK & CTRL_MASK) == 0, "Data and control GPIO overlap");
+_Static_assert(((DATA_MASK | CTRL_MASK) & (1u << CART_IRQ)) == 0, "IRQ must remain an input");
 _Static_assert(CART_RESET != CART_SAVE_CS &&
                ((1u << CART_RESET | 1u << CART_SAVE_CS) & PIO_CTRL_MASK) == 0,
                "Control GPIO overlap");
@@ -133,6 +134,56 @@ bool cart_bus_exchange(const uint8_t command[8], uint32_t clock, uint32_t gap,
 bool cart_bus_read_page(const uint8_t command[8], uint32_t clock, uint32_t gap,
                         uint32_t *destination, void (*while_receiving)(void)) {
     return exchange(command, clock, gap, 1, CART_HEADER_SIZE, destination, while_receiving);
+}
+
+bool cart_bus_write_page(const uint8_t command[8], uint32_t clock, uint32_t gap,
+                         const uint8_t data[CART_HEADER_SIZE]) {
+    if (state_machine < 0 || gap > 0x1fff ||
+        (clock != CART_CLOCK_HZ && clock != CART_CLOCK_FAST_HZ)) return false;
+    PIO pio = pio1;
+    int sm = pio_claim_unused_sm(pio, false);
+    if (sm < 0) return false;
+    int offset = pio_add_program(pio, &cart_bus_write_program);
+    if (offset < 0) {
+        pio_sm_unclaim(pio, (uint)sm);
+        return false;
+    }
+    const uint dma = (uint)dma_channel;
+    pio_sm_config config = cart_bus_write_program_get_default_config((uint)offset);
+    sm_config_set_out_pins(&config, CART_DATA_BASE, CART_DATA_COUNT);
+    sm_config_set_sideset_pins(&config, CART_CLK);
+    sm_config_set_out_shift(&config, true, false, 32);
+    sm_config_set_clkdiv(&config, (float)clock_get_hz(clk_sys) / (4 * clock));
+    pio_sm_init(pio, (uint)sm, (uint)offset, &config);
+    pio_interrupt_clear(pio, 0);
+    pio_sm_set_pindirs_with_mask(pio, (uint)sm, PIO_CTRL_MASK, PIO_CTRL_MASK | DATA_MASK);
+    pio_sm_exec(pio, (uint)sm, pio_encode_nop() | pio_encode_sideset(2, 3));
+
+    uint32_t words[5 + CART_HEADER_SIZE / 4] = {
+        command_word(command), command_word(command + 4), gap, CART_HEADER_SIZE - 1,
+    };
+    for (size_t i = 0; i < CART_HEADER_SIZE / 4; ++i) words[i + 4] = command_word(data + i * 4);
+    dma_channel_config cfg = dma_channel_get_default_config(dma);
+    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
+    channel_config_set_read_increment(&cfg, true);
+    channel_config_set_write_increment(&cfg, false);
+    channel_config_set_dreq(&cfg, pio_get_dreq(pio, (uint)sm, true));
+    dma_channel_configure(dma, &cfg, &pio->txf[sm], words, count_of(words), true);
+    for (uint pin = CART_DATA_BASE; pin < CART_DATA_BASE + CART_DATA_COUNT; ++pin) pio_gpio_init(pio, pin);
+    pio_gpio_init(pio, CART_CLK);
+    pio_gpio_init(pio, CART_ROM_CS);
+    pio_sm_set_enabled(pio, (uint)sm, true);
+
+    const absolute_time_t deadline = make_timeout_time_ms(25);
+    while (!pio_interrupt_get(pio, 0) && !time_reached(deadline)) tight_loop_contents();
+    const bool complete = pio_interrupt_get(pio, 0) && !dma_channel_is_busy(dma);
+    select_sio();
+    pio_sm_set_enabled(pio, (uint)sm, false);
+    if (!complete) dma_channel_abort(dma);
+    pio_interrupt_clear(pio, 0);
+    pio_remove_program(pio, &cart_bus_write_program, (uint)offset);
+    pio_sm_unclaim(pio, (uint)sm);
+    return complete;
 }
 
 bool cart_bus_open(void) {

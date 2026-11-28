@@ -12,3 +12,4 @@
 #define CART_SAVE_MISO (CART_DATA_BASE + 6)
 #define CART_SAVE_MOSI (CART_DATA_BASE + 7)
 #define CART_SAVE_CLOCK_HZ 1000000
+#define CART_IRQ 12 /* Input only. Required for Bluetooth cartridge saves. */

@@ -1,13 +1,12 @@
 import { OP, SerialLink, crc32, equal } from "./protocol.mjs";
-import { DS_BIOS_CRC32, DSI_BIOS_CRC32, KEY_BYTES, SAVE_PROFILES, backupSave, canRestore, changedPages, dumpRom,
-  extractDsiKey, extractKey, hexCRC32, identify, probeSave, readBanner, readExtendedHeader, readHeader, restoreSave, sha256 } from "./cartridge.mjs";
+import { DS_BIOS_CRC32, DSI_BIOS_CRC32, KEY_BYTES, SAVE_PROFILES, backupSave, canRestore, dumpRom,
+  extractDsiKey, extractKey, hexCRC32, identify, md5, probeSave, readBanner, readExtendedHeader, readHeader, resolveSaveGeometry, restoreSave } from "./cartridge.mjs";
 
 const $ = id => document.getElementById(id);
 const set = (id, value) => { $(id).textContent = value; };
 const STORAGE_KEY = "pico-ds-dumper.key1.v1";
 const DSI_STORAGE_KEY = "pico-ds-dumper.dsi-key1.v1";
 const filePickerAvailable = typeof showSaveFilePicker === "function";
-const directoryPickerAvailable = typeof showDirectoryPicker === "function";
 const ROM_EXPORTS = {
   full: { mode: "nominal", format: "emulator", extension: ".nds" },
   trimmed: { mode: "trimmed", format: "emulator", extension: ".trim.nds" },
@@ -22,7 +21,7 @@ let link, firmware, header, save, icon, iconNote, probeNote;
 let key, dsiKey;
 const saveProfileSelect = $("save-profile");
 for (const [number, profile] of Object.entries(SAVE_PROFILES)) {
-  if (Number(number) !== 2) saveProfileSelect.add(new Option(profile.label, number));
+  if (profile.label && ![2, 12, 13, 14].includes(Number(number))) saveProfileSelect.add(new Option(profile.label, number));
 }
 let active;
 let lastProgress = { label: "", time: 0 };
@@ -35,7 +34,7 @@ function activity(message, detail = "", error = false, retainProgress = false) {
   setupStatus.hidden = !$("activity-panel").hidden;
   set("detail", detail);
   $("detail").hidden = !detail;
-  $("activity").closest(".panel").dataset.error = error;
+  $("activity-panel").dataset.error = error;
   if (!retainProgress) $("progress").hidden = true;
 }
 
@@ -65,11 +64,15 @@ function progress(label, done, total, unit = "Bytes", started = null) {
   $("progress").hidden = false;
 }
 
+function canCheckSaveSize() {
+  return save?.canResolve && firmware?.save_write && firmware.capabilities.includes("save_restore") &&
+    firmware.firmware.localeCompare("0.10.5", "en", { numeric: true }) >= 0;
+}
+
 function render() {
   const connected = Boolean(link && firmware);
   const features = firmware?.capabilities || [];
   const ready = connected && Boolean(key);
-  set("page-title", ready ? "Cartridge" : "Setup");
   $("cartridge-panel").hidden = $("cartridge-actions").hidden = $("activity-panel").hidden = !ready;
   $("setup-status").hidden = ready || !$("setup-status").textContent;
   $("connection-status").dataset.connected = connected;
@@ -81,6 +84,7 @@ function render() {
   $("forget-ds-bios").disabled = $("forget-dsi-bios").disabled = Boolean(active);
   $("cancel").hidden = !active?.cancellable;
   $("cancel").disabled = Boolean(active?.controller.signal.aborted);
+  $("firmware").hidden = !connected;
   set("firmware", connected ? `Pico 2 W · Firmware ${firmware.firmware}` : "No Pico connected");
   set("ds-bios-status", key ? "DS key saved in this browser." : "Required to use the cartridge tools.");
   set("dsi-bios-status", dsiKey ? "DSi key saved in this browser." : "Also required when dumping DSi-enhanced ROMs.");
@@ -100,25 +104,38 @@ function render() {
   const expandedSaves = features.includes("save_profiles");
   $("save-profile-controls").hidden = !expandedSaves || !save?.canSelect;
   saveProfileSelect.disabled = Boolean(active);
+  // Firmware 0.10.4 added IR flash, EEPROM and FRAM writes to the existing restore protocol.
+  const extendedRestore = firmware?.firmware?.localeCompare("0.10.4", "en", { numeric: true }) >= 0;
+  const readyToRestore = canRestore(header, save, extendedRestore) &&
+    (!save?.restoreFirmware || firmware.firmware.localeCompare(save.restoreFirmware, "en", { numeric: true }) >= 0);
+  const restoreUpdate = canRestore(header, save) && !readyToRestore ?
+    ` · Update to Pico firmware ${save.restoreFirmware ?? "0.10.4"} or later to restore this save.` : "";
+  const canCheckSize = filePickerAvailable && canCheckSaveSize();
+  const saveSizeHint = canCheckSize ? "Save size is unverified. Use Back up save to verify it before restoring." : "";
+  const saveCode = header?.code.slice(0, 3);
+  const specializedSave = saveCode === "UZP" ? "Bluetooth save access requires Pico firmware 0.10.7 and the cartridge IRQ connected to GP12." :
+    ["UOR", "UXB", "USK", "UGD"].includes(saveCode) ? "NAND cartridge save access is not supported yet." : "";
+  const nandBiosRequired = save?.nand && header?.unit !== 0 && !dsiKey;
   const chipId = save?.id ? ` · ID ${save.id.toUpperCase()}` : "";
   const capacity = save?.size < 1024 ? `${number.format(save.size)} bytes` : `${number.format(save?.size / 1024)} KiB`;
   set("save-status", save?.profile ? (save.experimental ?
-    `${save.label} · Experimental backup only. Capacity is unverified.${chipId}` :
-    `${save.chip} · ${capacity}${chipId}`) : probeNote || (save ?
+    `${save.label} · ${saveSizeHint || "Experimental backup only. Capacity is unverified."}${chipId}` :
+    `${save.chip} · ${capacity}${chipId}${restoreUpdate}${save.readOnly ? " · Backup only." : ""}${nandBiosRequired ? " · Choose a DSi ARM7 BIOS to back up this save." : ""}`) : probeNote || specializedSave || saveSizeHint || (save ?
       `${save.canSelect ? "Capacity could not be identified. Select a profile for a read-only test." : "Save chip not identified."}${chipId}` :
       "Checking the save chip."));
   let romRequirement = "";
   if (!header) romRequirement = "Read a cartridge to dump its ROM.";
   else if (!features.includes("rom_dump")) romRequirement = "This firmware does not support ROM dumping.";
-  else if (header.unit === 2) {
+  else if (header.unit === 2 || header.unit === 3) {
     if (!features.includes("rom_dsi")) romRequirement = "Update the Pico firmware to dump DSi-enhanced cartridges.";
+    else if (header.unit === 3 && firmware.firmware.localeCompare("0.10.6", "en", { numeric: true }) < 0) romRequirement = "Update the Pico firmware to dump DSi-exclusive cartridges.";
     else if (!header.dsi) romRequirement = "Could not verify the DSi ROM size. Read the cartridge again.";
-    else if (!dsiKey) romRequirement = "Use “Choose DSi BIOS file” to enable ROM export for this cartridge.";
+    else if (!dsiKey) romRequirement = "Game requires DSi ARM7 BIOS to enable ROM export.";
   } else if (header.unit !== 0) romRequirement = "This firmware does not support this cartridge’s ROM mode.";
   $("dump-rom").disabled = !ready || !filePickerAvailable || Boolean(romRequirement) || Boolean(active);
-  $("backup-save").disabled = !ready || !filePickerAvailable || !save?.profile || Boolean(active);
-  $("restore-pick").disabled = !ready || !directoryPickerAvailable || !features.includes("save_restore") ||
-    !firmware?.save_write || !canRestore(header, save) ||
+  $("backup-save").disabled = !ready || !filePickerAvailable || !(save?.profile || canCheckSize) || nandBiosRequired || Boolean(active);
+  $("restore-pick").disabled = !ready || !features.includes("save_restore") ||
+    !firmware?.save_write || nandBiosRequired || !readyToRestore ||
     (!expandedSaves && !(header.code === "ASFP" && header.revision === 0 && save.id === "621600")) || Boolean(active);
   const romExport = $("rom-export");
   romExport.disabled = Boolean(active);
@@ -189,7 +206,7 @@ async function refreshCartridge() {
   render();
   header = await readHeader(link);
   let dsiHeaderError;
-  if (header.unit === 2 && firmware.capabilities.includes("rom_dsi")) {
+  if ((header.unit === 2 || header.unit === 3) && firmware.capabilities.includes("rom_dsi")) {
     try { header = await readExtendedHeader(link, header); }
     catch (error) { dsiHeaderError = error; }
   }
@@ -199,13 +216,21 @@ async function refreshCartridge() {
   if (firmware.capabilities.includes("save_probe")) {
     try {
       save = await probeSave(link, header);
+      if (!save.profile && header.code.startsWith("C2S") &&
+          firmware.firmware.localeCompare("0.10.9", "en", { numeric: true }) < 0) {
+        probeNote = "Update to Pico firmware 0.10.9 or later to access this cartridge’s save.";
+      }
       const ranger2 = ["YP2P", "YP2E", "YP2J"].includes(header.code);
       if (ranger2 && save.canSelect && firmware.capabilities.includes("save_profiles")) {
         save = await probeSave(link, header, 1);
         saveProfileSelect.value = "1";
       }
     }
-    catch (error) { probeNote = `Could not identify the save chip. ${error.message}`; }
+    catch (error) {
+      probeNote = header.code.startsWith("UZP") ?
+        "The Bluetooth controller did not respond. Check the cartridge IRQ connection to GP12." :
+        `Could not identify the save chip. ${error.message}`;
+    }
   } else {
     probeNote = "This firmware does not support save chip detection.";
   }
@@ -263,9 +288,6 @@ for (const type of ["ds", "dsi"]) {
     if (!file) return;
     void run(async () => {
       const extract = dsi ? extractDsiKey : extractKey;
-      if (file.size !== (dsi ? 0x10000 : 0x4000)) {
-        throw new Error(dsi ? "Choose a 64 KiB DSi ARM7 BIOS file." : "Choose a 16 KiB DS ARM7 BIOS file.");
-      }
       const bios = new Uint8Array(await file.arrayBuffer());
       try {
         const bytes = extract(bios);
@@ -319,21 +341,12 @@ $("dump-rom").addEventListener("click", () => run(async signal => {
       (done, total) => progress("Reading ROM…", done, total, null, started), signal,
       features.includes("rom_batch"), format, dsiKey, batchOpcode);
     await writer.close();
-    activity(`Saved ${file.name} · ${number.format(result.size)} Bytes`, `SHA-256 ${result.hash}`, false, true);
+    activity(`Saved ${file.name} · ${number.format(result.size)} Bytes`, `MD5 ${result.hash}`, false, true);
   } catch (error) {
     try { await writer.abort(); } catch {}
     throw error;
   }
 }, { cancellable: true }));
-
-async function requireNewFile(directory, name) {
-  try {
-    await directory.getFileHandle(name);
-    throw new Error(`The file ${name} already exists.`);
-  } catch (error) {
-    if (error.name !== "NotFoundError") throw error;
-  }
-}
 
 async function writeFile(handle, contents) {
   const writer = await handle.createWritable();
@@ -346,130 +359,65 @@ async function writeFile(handle, contents) {
   }
 }
 
-function saveBackupName(target, suffix) {
-  const date = new Date().toISOString().replace(/[:.]/g, "-");
-  return `${basename(target)} ${suffix} ${date}.sav`;
-}
-
 async function verifyBackupFile(handle, backup) {
   const actual = new Uint8Array(await (await handle.getFile()).arrayBuffer());
-  if (!equal(actual, backup.bytes) || await sha256(actual) !== backup.hash) {
+  if (!equal(actual, backup.bytes) || md5(actual) !== backup.hash) {
     throw new Error("Could not verify the saved backup.");
   }
-}
-
-async function storeBackup(directory, target, backup, suffix, signal) {
-  const name = saveBackupName(target, suffix);
-  const metadataName = `${name}.json`;
-  await requireNewFile(directory, name);
-  await requireNewFile(directory, metadataName);
-  signal.throwIfAborted();
-  const file = await directory.getFileHandle(name, { create: true });
-  await writeFile(file, backup.bytes);
-  const metaFile = await directory.getFileHandle(metadataName, { create: true });
-  await writeFile(metaFile, JSON.stringify(backup.metadata, null, 2) + "\n");
-  await verifyBackupFile(file, backup);
-  const metadata = JSON.parse(await (await metaFile.getFile()).text());
-  if (metadata.sha256 !== backup.hash) {
-    throw new Error("Could not verify the saved backup.");
-  }
-  signal.throwIfAborted();
-  return { name, directory: directory.name };
 }
 
 $("backup-save").addEventListener("click", () => run(async signal => {
-  const port = link, target = header, profile = save;
+  const port = link, target = header;
+  const checkSize = canCheckSaveSize();
   const file = await showSaveFilePicker({
-    suggestedName: `${basename(target)}.sav`,
+    suggestedName: `${basename(target)}${checkSize ? ".diagnostic" : ""}.sav`,
     types: [{ description: "Nintendo DS Save", accept: { "application/octet-stream": [".sav"] } }],
   });
   signal.throwIfAborted();
+  const profile = checkSize ? await probeSave(port, target, 4) : save;
   const started = performance.now();
   progress("Reading save…", 0, profile.size, null, started);
   const result = await backupSave(port, target, profile,
-    (done, total) => progress("Reading save…", done, total, null, started), signal);
+    (done, total) => progress("Reading save…", done, total, null, started), signal, { key, dsiKey });
   signal.throwIfAborted();
   await writeFile(file, result.bytes);
   await verifyBackupFile(file, result);
-  activity(`Saved ${file.name} and verified it byte for byte.`, `SHA-256 ${result.hash}`, false, true);
+  activity(`Saved ${file.name} and verified it byte for byte.`, `MD5 ${result.hash}`, false, true);
+  if (checkSize) await checkBackedUpSaveSize(port, target, profile, result, file.name, signal);
 }, { cancellable: true }));
 
-function displayRestoreDetails(entries) {
-  $("restore-details").replaceChildren(...entries.map(([field, value]) => {
-    const group = document.createElement("div");
-    const name = document.createElement("dt");
-    const data = document.createElement("dd");
-    name.textContent = field;
-    data.textContent = value;
-    group.append(name, data);
-    return group;
-  }));
+async function checkBackedUpSaveSize(port, target, profile, backup, filename, signal) {
+  signal.throwIfAborted();
+  if (!confirm(`Detect save size for ${target.title} (${target.code})?\n\n` +
+    `Verified backup: ${filename}\nMD5: ${backup.hash}\n\n` +
+    "The Pico may briefly change up to three bytes and will restore them. Keep the Pico connected.")) {
+    activity("Save size detection canceled.");
+    return;
+  }
+  activity("Detecting and verifying save size…");
+  try { save = await resolveSaveGeometry(port, target, profile, backup.bytes, signal); }
+  catch (error) { throw new Error(`Save size detection stopped. Backup: ${filename}. ${error.message}`, { cause: error }); }
+  saveProfileSelect.value = "0";
+  activity(`Verified ${save.size / 1024} KiB save. Click Restore save to choose a .sav file.`, `MD5 ${backup.hash}`);
 }
 
-function confirmRestore(port, target, profile, file, desired, targetHash, signal) {
+function confirmRestore(signal) {
   signal.throwIfAborted();
   const dialog = $("restore-dialog");
-  const confirm = $("restore-confirm");
-  const apply = $("restore-apply");
-  const cancel = $("restore-cancel");
-  const choose = $("restore-backup");
   const events = new AbortController();
   const options = { signal: events.signal };
-  const confirmation = `RESTORE ${target.code}`;
-  $("restore-token").textContent = confirmation;
-  const details = [
-    ["Target", `${target.title} · ${target.code} · Revision ${target.revision} · ${profile.chip}`],
-    ["Input file", `${file.name} · ${number.format(desired.length)} Bytes`],
-    ["Input SHA-256", targetHash],
-  ];
-  let backup, committedBackup, collecting = false;
-  displayRestoreDetails(details);
-  confirm.disabled = apply.disabled = true;
-  cancel.disabled = choose.disabled = false;
-  choose.hidden = false;
-  confirm.value = dialog.returnValue = "";
-  set("restore-status", "The tool reads the current save twice and backs it up before writing.");
+  dialog.returnValue = "";
   dialog.showModal();
 
   return new Promise((resolve, reject) => {
-    function finish(error) {
+    dialog.addEventListener("close", () => {
       events.abort();
-      if (error) reject(error);
-      else resolve(dialog.returnValue === "apply" && committedBackup && confirm.value === confirmation
-        ? { backup, location: committedBackup } : null);
-    }
+      resolve(dialog.returnValue === "write");
+    }, options);
     signal.addEventListener("abort", () => {
       events.abort();
       dialog.close();
       reject(signal.reason);
-    }, options);
-    dialog.addEventListener("close", () => finish(), options);
-    dialog.addEventListener("cancel", event => { if (collecting) event.preventDefault(); }, options);
-    confirm.addEventListener("input", () => {
-      apply.disabled = !committedBackup || confirm.value !== confirmation;
-    }, options);
-    choose.addEventListener("click", async () => {
-      if (collecting) return;
-      collecting = true;
-      choose.disabled = cancel.disabled = true;
-      try {
-        const directory = await showDirectoryPicker({ mode: "readwrite", id: "ndscart-backups" });
-        backup = await backupSave(port, target, profile, (done, total) => {
-          if (done % (64 * 1024) === 0) set("restore-status", `Backup read: ${number.format(done)} / ${number.format(total)} Bytes`);
-        }, signal);
-        committedBackup = await storeBackup(directory, target, backup, "Before restore", signal);
-        displayRestoreDetails([...details, ["Fresh backup", `${committedBackup.directory}/${committedBackup.name}`],
-          ["Backup SHA-256", backup.hash], ["Pages to change", String(changedPages(backup.bytes, desired).length)]]);
-        set("restore-status", "Backup saved and verified.");
-        choose.hidden = true;
-        confirm.disabled = false;
-        confirm.focus();
-      } catch (error) {
-        if (!signal.aborted) set("restore-status", error.name === "AbortError" ? "No backup folder selected." : error.message);
-      } finally {
-        collecting = false;
-        choose.disabled = cancel.disabled = false;
-      }
     }, options);
   });
 }
@@ -483,18 +431,16 @@ $("restore-file").addEventListener("change", event => {
     const port = link, target = header, profile = save;
     if (!canRestore(target, profile) || file.size !== profile.size) throw new Error(`The .sav file must be exactly ${number.format(profile.size)} bytes.`);
     const desired = new Uint8Array(await file.arrayBuffer());
-    const choice = await confirmRestore(port, target, profile, file, desired, await sha256(desired), signal);
-    if (!choice) { activity("Restore canceled."); return; }
-    const location = `${choice.location.directory}/${choice.location.name}`;
+    if (!await confirmRestore(signal)) { activity("Restore canceled."); return; }
+    activity("Checking the cartridge…");
     try {
-      activity("Checking the cartridge and its current save again…");
-      const result = await restoreSave(port, target, profile, choice.backup.bytes, desired,
-        (label, done, total, unit) => progress(label, done, total, unit), signal);
+      const result = await restoreSave(port, target, profile, desired,
+        (label, done, total, unit) => progress(label, done, total, unit), signal, { key, dsiKey });
       activity(`Save verified · ${number.format(result.pages)} pages changed`,
-        `SHA-256 ${result.hash} · Backup ${location}`, false, true);
+        `MD5 ${result.hash}`, false, true);
     } catch (error) {
-      activity(error.name === "AbortError" ? "Restore canceled. Check the current save on the cartridge." : error.message,
-        `Backup: ${location}`, true);
+      if (error.name !== "AbortError") throw error;
+      activity("Restore canceled. Check the current save on the cartridge.", "", true);
     }
   }, { cancellable: true });
 });

@@ -1,5 +1,4 @@
 import { OP, BLOCK, ROM_BATCH_BYTES, ROM_REQUEST_WINDOW, DeviceError, addressBytes, checkedBlock, crc32, equal, expectEmpty, hex, join, readBlock, viewOf } from "./protocol.mjs";
-import { SHA256 } from "./sha256.mjs";
 
 export const KEY_BYTES = 0x1048;
 export const DS_BIOS_CRC32 = 0x1280f0d5;
@@ -18,6 +17,14 @@ export const SAVE_PROFILES = Object.freeze({
   9: { profile: "flash-512k", label: "512 KiB Flash", size: 512 * 1024, addressBytes: 3 },
   10: { profile: "flash-1m", label: "1 MiB Flash", size: 1024 * 1024, addressBytes: 3 },
   11: { profile: "flash-8m", label: "8 MiB Flash", size: 8192 * 1024, addressBytes: 3 },
+  12: { profile: "nor-8m", label: "8 MiB Flash", size: 8192 * 1024, addressBytes: 3, sectorSize: 4096 },
+  13: { profile: "spi-16k", label: "16 KiB EEPROM/FRAM", size: 16 * 1024, addressBytes: 2 },
+  14: { profile: "nor-m25p64", label: "8 MiB Flash", size: 8192 * 1024, addressBytes: 3, sectorSize: 65536 },
+  15: { profile: "nand-8m", size: 8 * 1024 * 1024, nand: true, sectorSize: 2048, readOnlyTail: 0x20000 },
+  16: { profile: "nand-16m", size: 16 * 1024 * 1024, nand: true, sectorSize: 2048 },
+  17: { profile: "nand-64m", size: 64 * 1024 * 1024, nand: true, sectorSize: 2048 },
+  18: { profile: "bluetooth-32k", size: 32 * 1024, bluetooth: true },
+  19: { profile: "nand-128m", size: 128 * 1024 * 1024, nand: true, readOnly: true },
 });
 const CHIPS = {
   "621600": { number: 1, name: "LE25FW203A", writable: true },
@@ -25,9 +32,13 @@ const CHIPS = {
   "204012": { number: 1, name: "M45PE20", writable: true },
   "204013": { number: 9, name: "M45PE40", writable: true },
   "204014": { number: 10, name: "M45PE80", writable: true },
-  c22208: { number: 7, name: "FM25V02A" },
-  c22248: { number: 7, name: "FM25V02A" },
+  c22208: { number: 7, name: "FM25V02A", writable: true },
+  c22248: { number: 7, name: "FM25V02A", writable: true },
   c22017: { number: 11, name: "Macronix 64-Mbit NOR" },
+  "202017": { number: 14, name: "M25P64" },
+  "621100": { number: 9, name: "LE25FW403A", writable: true, restoreFirmware: "0.10.8" },
+  "208013": { number: 9, name: "M25PE40", writable: true, restoreFirmware: "0.10.8" },
+  c22211: { number: 8, name: "MX25L1021E", writable: true, restoreFirmware: "0.10.8", sectorSize: 4096 },
 };
 const PAGE = 256;
 const decoder = new TextDecoder();
@@ -61,15 +72,17 @@ export function cartridgeHeader(bytes) {
 }
 
 export function extractKey(bios) {
-  if (bios.length !== 0x4000 || crc32(bios) !== DS_BIOS_CRC32) {
-    throw new Error(`Choose a 16 KiB DS ARM7 BIOS with CRC32 ${hexCRC32(DS_BIOS_CRC32)}.`);
+  const checksum = crc32(bios);
+  if (bios.length !== 0x4000 || checksum !== DS_BIOS_CRC32) {
+    throw new Error(`File with mismatched CRC32 selected (${hexCRC32(checksum)}). Please choose a valid 16 KiB DS ARM7 BIOS.`);
   }
   return new Uint8Array(bios.subarray(0x30, 0x30 + KEY_BYTES));
 }
 
 export function extractDsiKey(bios) {
-  if (bios.length !== 0x10000 || crc32(bios) !== DSI_BIOS_CRC32) {
-    throw new Error(`Choose a 64 KiB DSi ARM7 BIOS with CRC32 ${hexCRC32(DSI_BIOS_CRC32)}.`);
+  const checksum = crc32(bios);
+  if (bios.length !== 0x10000 || checksum !== DSI_BIOS_CRC32) {
+    throw new Error(`File with mismatched CRC32 selected (${hexCRC32(checksum)}). Please choose a valid 64 KiB DSi ARM7 BIOS.`);
   }
   return new Uint8Array(bios.subarray(0xc6d0, 0xc6d0 + KEY_BYTES));
 }
@@ -261,21 +274,25 @@ export async function readBanner(link, key, header) {
 }
 
 export async function dumpRom(link, key, header, mode, writable, progress, signal, batch = false, format = "raw", dsiKey, batchOpcode = OP.romBatch) {
-  if (header.unit === 2 && (!header.dsi || !dsiKey)) throw new Error("DSi firmware support and an ARM7i BIOS key are required.");
-  if ((header.unit !== 0 && header.unit !== 2) || header.used < 0x8000 || header.used > header.nominal ||
+  if ((header.unit === 2 || header.unit === 3) && (!header.dsi || !dsiKey)) throw new Error("DSi firmware support and an ARM7i BIOS key are required.");
+  if (![0, 2, 3].includes(header.unit) || header.used < 0x8000 || header.used > header.nominal ||
       header.headerSize < BLOCK || header.headerSize > header.used) throw new Error("Invalid ROM size.");
-  const length = mode === "trimmed" ? header.used : header.nominal;
-  const hash = new SHA256();
+  let length = mode === "trimmed" ? header.used : header.nominal;
+  // Some DS titles store a Download Play authentication record beyond used ROM size.
+  const auth = mode === "trimmed" && header.unit === 0 && length + 0x88 <= header.nominal ?
+    new Uint8Array(0x88) : null;
+  const readLength = length + (auth?.length ?? 0);
+  const hash = new MD5();
   const buffer = new Uint8Array(batch ? ROM_BATCH_BYTES * ROM_REQUEST_WINDOW : ROM_BATCH_BYTES);
   let buffered = 0;
   await withRom(link, key, header, async () => {
     const blockSize = batch ? ROM_BATCH_BYTES : BLOCK;
     const maxRequests = batch ? ROM_REQUEST_WINDOW : 1;
-    for (let offset = 0; offset < length;) {
+    for (let offset = 0; offset < readLength;) {
       signal.throwIfAborted();
-      const count = Math.min(maxRequests, Math.ceil((length - offset) / blockSize));
+      const count = Math.min(maxRequests, Math.ceil((readLength - offset) / blockSize));
       const sizes = Array.from({ length: count }, (_, index) =>
-        Math.min(blockSize, Math.ceil((length - offset - index * blockSize) / BLOCK) * BLOCK));
+        Math.min(blockSize, Math.ceil((readLength - offset - index * blockSize) / BLOCK) * BLOCK));
       let blocks;
       if (count > 1) {
         const addresses = sizes.map((_, index) => addressBytes(offset + index * blockSize));
@@ -299,20 +316,32 @@ export async function dumpRom(link, key, header, mode, writable, progress, signa
             data.subarray(Math.max(0, 0x1000 - offset), 0x4000 - offset).some(Boolean)) {
           throw new Error("Unexpected ROM padding.");
         }
-        const block = data.subarray(0, Math.min(data.length, length - offset));
+        const block = data.subarray(0, Math.max(0, Math.min(data.length, length - offset)));
         buffer.set(block, buffered);
         buffered += block.length;
-        offset += block.length;
+        if (auth && offset + data.length > length) {
+          const start = Math.max(offset, length);
+          const end = Math.min(offset + data.length, readLength);
+          auth.set(data.subarray(start - offset, end - offset), start - length);
+        }
+        offset += Math.min(data.length, readLength - offset);
       }
 
-      if (buffered === buffer.length || offset === length) {
+      if (buffered && (buffered === buffer.length || offset >= length)) {
         const chunk = buffer.subarray(0, buffered);
-        if (format === "emulator" && offset === buffered) decryptSecureArea(chunk, key, header);
+        if (format === "emulator" && Math.min(offset, length) === buffered) decryptSecureArea(chunk, key, header);
         hash.update(chunk);
         await writable.write(chunk);
         buffered = 0;
-        progress(offset, length);
+        progress(Math.min(offset, length), length);
       }
+    }
+    if (auth?.[0] === 0x61 && auth[1] === 0x63) {
+      signal.throwIfAborted();
+      hash.update(auth);
+      await writable.write(auth);
+      length += auth.length;
+      progress(length, length);
     }
   }, header.dsi ? dsiKey : undefined);
   signal.throwIfAborted();
@@ -332,27 +361,53 @@ export async function probeSave(link, header, requested = 0) {
   const id = hex(data.subarray(1, 4));
   const stableId = equal(data.subarray(1, 4), data.subarray(5, 8));
   const floatingId = id === "ffffff" && hex(data.subarray(5, 8)) === "000000";
-  const idle = data[0] === data[4] && !(data[0] & 3);
-  const evidence = { pullUp: hex(data.subarray(0, 4)), pullDown: hex(data.subarray(4, 8)) };
-  const status = hex(data.subarray(0, 1));
+  const explorersOfSky = data[8] === 5 && header.code.startsWith("C2S") && floatingId &&
+    (data[0] === 0 || data[0] === 2);
+  const idle = data[0] === data[4] && (!(data[0] & 3) || explorersOfSky);
+  // The 128 KiB EEPROM can present a latched WEL bit before an authorized restore.
+  const statusSamples = explorersOfSky ? Uint8Array.from(data, (byte, i) => i === 0 || i === 4 ? byte & ~2 : byte) : data;
+  const evidence = { pullUp: hex(statusSamples.subarray(0, 4)), pullDown: hex(statusSamples.subarray(4, 8)) };
+  const status = hex(statusSamples.subarray(0, 1));
   const observedId = stableId && !["ffffff", "000000"].includes(id) ? id : null;
   const canSelect = idle && !(data[0] & 0xf0) && (stableId || floatingId);
   if (!data[8]) return { ...unknown, evidence, status, id: observedId, canSelect };
 
-  const number = data[8] & 0x7f;
+  if (data[8] === 0x40 && floatingId && data[0] === 0 && idle) {
+    return { ...unknown, evidence, status, canSelect, canResolve: true };
+  }
+  const number = data[8] & 0x3f;
+  const resolved = Boolean(data[8] & 0x40);
   const experimental = Boolean(data[8] & 0x80);
   const geometry = SAVE_PROFILES[number], chip = CHIPS[id];
-  const coherent = experimental ? canSelect && number === requested :
+  if (geometry?.bluetooth) {
+    if (!/^UZP[JIPSDF]$/.test(header.code) || data.subarray(0, 8).some(Boolean) || experimental || resolved) {
+      throw new Error("Inconsistent Bluetooth cartridge profile.");
+    }
+    return { ...geometry, number, requested: 0, chip: "BCM2070B0 Bluetooth flash", evidence, status, writable: true };
+  }
+  if (geometry?.nand) {
+    const code = { 15: "UXB", 16: "UOR", 17: "USK", 19: "UGDA" }[number];
+    if (!idle || !stableId || !/^ec7f0[01]$/.test(id) || !header.code.startsWith(code) || resolved || experimental) {
+      throw new Error("Inconsistent NAND cartridge profile.");
+    }
+    return { ...geometry, number, requested: 0, chip: "Cartridge NAND", evidence, status, writable: !geometry.readOnly };
+  }
+  const coherent = experimental ? canSelect && !resolved && number === requested :
+    resolved ? floatingId && data[0] === 0 && [3, 4, 7, 13].includes(number) :
     number === 2 ? floatingId && (data[0] & 0xf0) === 0xf0 :
-      stableId && chip?.number === number;
+      explorersOfSky || (stableId && (chip?.number === number || (number === 12 && id === "c22017")));
   if (!idle || !geometry || !coherent) throw new Error("Inconsistent save chip profile.");
-  return { ...geometry, number: data[8], requested, chip: experimental ? geometry.label : chip?.name ?? geometry.label,
+  return { ...geometry, ...(chip?.sectorSize && { sectorSize: chip.sectorSize }),
+    ...(chip?.restoreFirmware && { restoreFirmware: chip.restoreFirmware }),
+    number: data[8], requested, chip: resolved ? "SPI EEPROM/FRAM" : experimental ? geometry.label : chip?.name ?? geometry.label,
     id: observedId, status, evidence, experimental, canSelect: experimental && canSelect,
-    writable: !experimental && Boolean(chip?.writable) && data[0] === 0 };
+    canResolve: experimental && geometry.addressBytes === 2 && floatingId && data[0] === 0,
+    writable: resolved || (explorersOfSky && idle) || (!experimental && (number === 2 ? data[0] === 0xf0 : (Boolean(chip?.writable) || number === 12 || (number === 14 && header.code.startsWith("VAA"))) && data[0] === 0)) };
 }
 
-export function canRestore(header, save) {
-  return header?.unit === 0 && !header.code.startsWith("I") && Boolean(save?.writable);
+export function canRestore(header, save, extended = true) {
+  if (!save?.writable || save.experimental || ![0, 2, 3].includes(header?.unit)) return false;
+  return extended || (header.unit === 0 && !header.code.startsWith("I") && ![2, 5, 7, 12, 14, 15, 16, 17, 18].includes(save.number) && !(save.number & 0x40) && !save.restoreFirmware);
 }
 
 async function verifyProfile(link, header, save) {
@@ -360,36 +415,74 @@ async function verifyProfile(link, header, save) {
   if (JSON.stringify(actual) !== JSON.stringify(save)) throw new Error("The save chip profile changed.");
 }
 
-async function readSave(link, save, progress, signal) {
+async function readSave(link, save, progress, signal, romKeys) {
+  if (save?.nand) {
+    if (!romKeys?.key || (romKeys.header.unit !== 0 && !romKeys.dsiKey)) {
+      throw new Error("An ARM7 BIOS key is required for this NAND save.");
+    }
+    return withRom(link, romKeys.key, romKeys.header, () => readSaveBlocks(link, save, progress, signal),
+      romKeys.header.unit === 0 ? undefined : romKeys.dsiKey);
+  }
+  return readSaveBlocks(link, save, progress, signal);
+}
+
+async function readSaveBlocks(link, save, progress, signal) {
   if (!save?.profile || !save.number || save.size % BLOCK) throw new Error("Unknown save profile.");
   const bytes = new Uint8Array(save.size);
   for (let offset = 0; offset < bytes.length; offset += BLOCK) {
     signal.throwIfAborted();
-    bytes.set(await readBlock(link, OP.saveRead, offset, Uint8Array.of(save.number)), offset);
+    const opcode = save.nand ? OP.nandRead : OP.saveRead;
+    const options = save.nand ? undefined : Uint8Array.of(save.number);
+    bytes.set(await readBlock(link, opcode, offset, options), offset);
     progress(offset + BLOCK, bytes.length);
   }
   signal.throwIfAborted();
   return bytes;
 }
 
-export async function sha256(bytes) {
-  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
-}
-
-export async function backupSave(link, header, save, progress, signal) {
+export async function backupSave(link, header, save, progress, signal, keys) {
+  const romKeys = keys && { ...keys, header };
   await verifyProfile(link, header, save);
-  const first = await readSave(link, save, (done, total) => progress(done, total * 2), signal);
+  const first = await readSave(link, save, (done, total) => progress(done, total * 2), signal, romKeys);
   await verifyProfile(link, header, save);
-  const second = await readSave(link, save, (done, total) => progress(total + done, total * 2), signal);
+  const second = await readSave(link, save, (done, total) => progress(total + done, total * 2), signal, romKeys);
   await verifyProfile(link, header, save);
   if (!equal(first, second)) throw new Error("The two save reads differ.");
-  const hash = await sha256(first);
+  const hash = md5(first);
   return { bytes: first, hash, metadata: {
     game_code: header.code, rom_revision: header.revision, chip: save.chip,
     backup_profile: save.profile, jedec_id: save.id?.toUpperCase() ?? null, address_bytes: save.addressBytes,
-    backup_size: first.length, independent_reads: 2, sha256: hash, experimental: save.experimental,
+    backup_size: first.length, independent_reads: 2, md5: hash, experimental: save.experimental,
     created_at: new Date().toISOString(), evidence: save.evidence,
   } };
+}
+
+export async function resolveSaveGeometry(link, header, profile, backup, signal) {
+  if (profile.number !== 0x84 || backup.length !== profile.size) throw new Error("Invalid diagnostic backup.");
+  await verifyProfile(link, header, profile);
+  if (!equal(backup, await readSave(link, profile, () => {}, signal))) {
+    throw new Error("The save changed after the diagnostic backup.");
+  }
+  const originals = Uint8Array.from([0x1fff, 0x3fff, 0x7fff, 0xffff], offset => backup[offset]);
+  signal.throwIfAborted();
+  let verified = false;
+  try {
+    const token = await link.request(OP.restoreChallenge, Uint8Array.of(4));
+    if (token.length !== 8) throw new Error("Invalid write authorization.");
+    await expectEmpty(link, OP.restoreArm, token);
+    const result = await link.request(OP.restoreResolve, join(token, originals), 6000);
+    if (result.length !== 1 || ![3, 4, 7, 13].includes(result[0])) throw new Error("Invalid detected save size.");
+    await verifyProfile(link, header, profile);
+    if (!equal(backup, await readSave(link, profile, () => {}, signal))) {
+      throw new Error("The full save readback differs from the diagnostic backup.");
+    }
+    const save = await probeSave(link, header);
+    if (save.number !== (0x40 | result[0])) throw new Error("Could not confirm the detected save size.");
+    verified = true;
+    return save;
+  } finally {
+    try { await expectEmpty(link, OP.restoreEnd, verified ? undefined : Uint8Array.of(1)); } catch {}
+  }
 }
 
 export function changedPages(previous, desired) {
@@ -400,31 +493,56 @@ export function changedPages(previous, desired) {
   return pages;
 }
 
-export async function restoreSave(link, header, save, backup, desired, progress, signal) {
-  if (!canRestore(header, save) || backup.length !== save.size || desired.length !== save.size) {
+export async function restoreSave(link, header, save, desired, progress, signal, keys) {
+  const romKeys = keys && { ...keys, header };
+  if (!canRestore(header, save) || desired.length !== save.size) {
     throw new Error("Invalid restore profile or save file size.");
   }
   await verifyProfile(link, header, save);
-  if (!equal(backup, await readSave(link, save, () => {}, signal))) {
-    throw new Error("The save changed after the backup.");
+  const current = await readSave(link, save, () => {}, signal, romKeys);
+  const pages = changedPages(current, desired);
+  if (save.readOnlyTail && pages.at(-1) >= save.size - save.readOnlyTail) {
+    throw new Error("This file changes the cartridge’s read-only NAND region.");
   }
-  const pages = changedPages(backup, desired);
   if (pages.length) {
+    if (save.nand) {
+      await withRom(link, keys.key, header, writePages, header.unit === 0 ? undefined : keys.dsiKey);
+    } else {
+      await writePages();
+    }
+  }
+  await verifyProfile(link, header, save);
+  const actual = await readSave(link, save, (done, total) => progress("Verifying save", done, total, "Bytes"), signal, romKeys);
+  if (!equal(desired, actual)) {
+    const offset = desired.findIndex((byte, i) => byte !== actual[i]);
+    throw new Error(`Full save readback differs at 0x${offset.toString(16)}`);
+  }
+  return { pages: pages.length, hash: md5(actual) };
+
+  async function writePages() {
     let complete = false;
     try {
       signal.throwIfAborted();
       const token = await link.request(OP.restoreChallenge);
       if (token.length !== 8) throw new Error("Invalid write authorization.");
       await expectEmpty(link, OP.restoreArm, token);
-      for (const [index, offset] of pages.entries()) {
+      const sectors = save.sectorSize ?
+        [...new Set(pages.map(offset => offset - offset % save.sectorSize))] : pages;
+      const offsets = save.sectorSize ?
+        sectors.flatMap(base => Array.from({ length: save.sectorSize / PAGE }, (_, i) => base + i * PAGE)) : pages;
+      for (const [index, offset] of offsets.entries()) {
         signal.throwIfAborted();
         try {
-          await expectEmpty(link, OP.restorePage,
-            join(token, addressBytes(offset), desired.subarray(offset, offset + PAGE)));
+          const payload = join(token, addressBytes(offset), desired.subarray(offset, offset + PAGE));
+          if (save.sectorSize || save.bluetooth) {
+            if ((await link.request(OP.restorePage, payload, 9000)).length) throw new Error("Unexpected restore response.");
+          } else {
+            await expectEmpty(link, OP.restorePage, payload);
+          }
         } catch (error) {
           throw new Error(`Restore stopped at page 0x${offset.toString(16)}. ${error.message}`, { cause: error });
         }
-        progress("Writing save", index + 1, pages.length, "pages");
+        progress("Writing save", index + 1, offsets.length, "pages");
       }
       await expectEmpty(link, OP.restoreEnd);
       complete = true;
@@ -434,11 +552,93 @@ export async function restoreSave(link, header, save, backup, desired, progress,
       }
     }
   }
-  await verifyProfile(link, header, save);
-  const actual = await readSave(link, save, (done, total) => progress("Verifying save", done, total, "Bytes"), signal);
-  if (!equal(desired, actual)) {
-    const offset = desired.findIndex((byte, i) => byte !== actual[i]);
-    throw new Error(`Full save readback differs at 0x${offset.toString(16)}`);
+}
+
+// MD5 compression and padding as specified in RFC 1321.
+const SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+const CONSTANTS = Uint32Array.from({ length: 64 }, (_, i) =>
+  Math.floor(0x100000000 * Math.abs(Math.sin(i + 1))));
+
+export class MD5 {
+  state = new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]);
+  buffer = new Uint8Array(64);
+  words = new Uint32Array(16);
+  bytes = 0;
+  used = 0;
+
+  compress(view, offset) {
+    const words = this.words;
+    for (let i = 0; i < 16; i++) words[i] = view.getUint32(offset + 4 * i, true);
+    const state = this.state;
+    let a = state[0], b = state[1], c = state[2], d = state[3];
+    for (let i = 0; i < 64; i++) {
+      let mix, index;
+      if (i < 16) {
+        mix = (b & c) | (~b & d);
+        index = i;
+      } else if (i < 32) {
+        mix = (d & b) | (~d & c);
+        index = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        mix = b ^ c ^ d;
+        index = (3 * i + 5) % 16;
+      } else {
+        mix = c ^ (b | ~d);
+        index = (7 * i) % 16;
+      }
+      const shift = SHIFTS[(i >>> 4) * 4 + i % 4];
+      const sum = a + mix + CONSTANTS[i] + words[index];
+      a = d;
+      d = c;
+      c = b;
+      b = (b + ((sum << shift) | (sum >>> (32 - shift)))) | 0;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
   }
-  return { pages: pages.length, hash: await sha256(actual) };
+
+  update(bytes) {
+    if (this.finished) throw new Error("MD5 digest has already been finalized.");
+    this.bytes += bytes.length;
+    let offset = 0;
+    if (this.used) {
+      offset = Math.min(64 - this.used, bytes.length);
+      this.buffer.set(bytes.subarray(0, offset), this.used);
+      this.used += offset;
+      if (this.used < 64) return;
+      this.compress(new DataView(this.buffer.buffer), 0);
+      this.used = 0;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    while (offset + 64 <= bytes.length) {
+      this.compress(view, offset);
+      offset += 64;
+    }
+    this.buffer.set(bytes.subarray(offset));
+    this.used = bytes.length - offset;
+  }
+
+  digest() {
+    if (this.finished) throw new Error("MD5 digest has already been finalized.");
+    const tail = new Uint8Array(this.used < 56 ? 64 : 128);
+    tail.set(this.buffer.subarray(0, this.used));
+    tail[this.used] = 0x80;
+    const view = new DataView(tail.buffer);
+    view.setUint32(tail.length - 8, this.bytes * 8, true);
+    view.setUint32(tail.length - 4, Math.floor(this.bytes / 0x20000000), true);
+    for (let offset = 0; offset < tail.length; offset += 64) this.compress(view, offset);
+    this.finished = true;
+    const digest = new Uint8Array(16);
+    const output = new DataView(digest.buffer);
+    this.state.forEach((word, i) => output.setUint32(i * 4, word, true));
+    return Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+}
+
+export function md5(bytes) {
+  const hash = new MD5();
+  hash.update(bytes);
+  return hash.digest();
 }
