@@ -9,6 +9,11 @@ const STORAGE_KEY = "pico-ds-dumper.key1.v1";
 const DSI_STORAGE_KEY = "pico-ds-dumper.dsi-key1.v1";
 const THEME_STORAGE_KEY = "pico-ds-dumper.theme";
 const filePickerAvailable = typeof showSaveFilePicker === "function";
+const downloadAvailable = "download" in HTMLAnchorElement.prototype && typeof URL.createObjectURL === "function";
+const romExportAvailable = filePickerAvailable || (downloadAvailable &&
+  typeof navigator.storage?.getDirectory === "function" &&
+  typeof globalThis.FileSystemFileHandle?.prototype.createWritable === "function");
+const saveExportAvailable = filePickerAvailable || downloadAvailable;
 const ROM_EXPORTS = {
   full: { mode: "nominal", format: "emulator", extension: ".nds" },
   trimmed: { mode: "trimmed", format: "emulator", extension: ".trim.nds" },
@@ -175,8 +180,10 @@ function render() {
     (!save?.restoreFirmware || firmware.firmware.localeCompare(save.restoreFirmware, "en", { numeric: true }) >= 0);
   const restoreUpdate = canRestore(header, save) && !readyToRestore ?
     ` · Update to Pico firmware ${save.restoreFirmware ?? "0.10.4"} or later to restore this save.` : "";
-  const canCheckSize = filePickerAvailable && canCheckSaveSize();
-  const saveSizeHint = canCheckSize ? "Save size is unverified. Use Back up save to verify it before restoring." : "";
+  const diagnosticBackupAvailable = saveExportAvailable && canCheckSaveSize();
+  const saveSizeHint = diagnosticBackupAvailable ? (filePickerAvailable ?
+    "Save size is unverified. Use Back up save to verify it before restoring." :
+    "Save size is unverified. You can download a diagnostic backup. Use desktop Chrome to verify the size before restoring.") : "";
   const saveCode = header?.code.slice(0, 3);
   const specializedSave = saveCode === "UZP" ? "Bluetooth save access requires Pico firmware 0.10.7 and the cartridge IRQ connected to GP12." :
     ["UOR", "UXB", "USK", "UGD"].includes(saveCode) ? "NAND cartridge save access is not supported yet." : "";
@@ -197,19 +204,22 @@ function render() {
     else if (!header.dsi) romRequirement = "Could not verify the DSi ROM size. Read the cartridge again.";
     else if (!dsiKey) romRequirement = "Game requires DSi ARM7 BIOS to enable ROM export.";
   } else if (header.unit !== 0) romRequirement = "This firmware does not support this cartridge’s ROM mode.";
-  $("dump-rom").disabled = !ready || !filePickerAvailable || Boolean(romRequirement) || Boolean(active);
-  $("backup-save").disabled = !ready || !filePickerAvailable || !(save?.profile || canCheckSize) || nandBiosRequired || Boolean(active);
+  $("dump-rom").disabled = !ready || !romExportAvailable || Boolean(romRequirement) || Boolean(active);
+  $("backup-save").disabled = !ready || !saveExportAvailable || !(save?.profile || diagnosticBackupAvailable) || nandBiosRequired || Boolean(active);
   $("restore-pick").disabled = !ready || !features.includes("save_restore") ||
     !firmware?.save_write || nandBiosRequired || !readyToRestore ||
     (!expandedSaves && !(header.code === "ASFP" && header.revision === 0 && save.id === "621600")) || Boolean(active);
   const romExport = $("rom-export");
   romExport.disabled = Boolean(active);
   const { mode } = ROM_EXPORTS[romExport.value];
-  set("rom-hint", romRequirement || mib(mode === "trimmed" ? header?.used : header?.nominal) + " total.");
+  const totalHint = mib(mode === "trimmed" ? header?.used : header?.nominal) + " total.";
+  set("rom-hint", romRequirement || (filePickerAvailable ? totalHint : romExportAvailable ?
+    totalHint + " Select Save file after the ROM is read." : "ROM export requires desktop Chrome in this browser."));
 }
 
 async function run(work, { cancellable = false } = {}) {
   if (active) return;
+  clearExportDownload();
   const operation = { controller: new AbortController(), cancellable };
   active = operation;
   render();
@@ -440,6 +450,40 @@ for (const type of ["ds", "dsi"]) {
 const filename = value => value.replace(/[^a-zA-Z0-9_ -]/g, "_").trim() || "cartridge";
 const basename = target => `${filename(target.title)} (${filename(target.code)})`;
 
+function clearExportDownload() {
+  const download = $("export-download");
+  const url = download.getAttribute("href");
+  download.hidden = true;
+  download.removeAttribute("href");
+  download.removeAttribute("download");
+  if (url) URL.revokeObjectURL(url);
+}
+
+function offerDownload(name, file) {
+  const download = $("export-download");
+  download.href = URL.createObjectURL(file);
+  download.download = name;
+  download.hidden = false;
+}
+
+async function temporaryRomFile() {
+  const root = await navigator.storage.getDirectory();
+  const directory = await root.getDirectoryHandle("rom-exports", { create: true });
+  // Keep recent files available because the browser owns the download after the click.
+  const expiredBefore = Date.now() - 24 * 60 * 60 * 1000;
+  for await (const [name, handle] of directory.entries()) {
+    if (handle.kind !== "file" || !/^rom-[0-9a-f-]{36}\.tmp$/.test(name)) continue;
+    try {
+      if ((await handle.getFile()).lastModified < expiredBefore) await directory.removeEntry(name);
+    } catch (error) {
+      if (error.name !== "NotFoundError") throw error;
+    }
+  }
+  const name = `rom-${crypto.randomUUID()}.tmp`;
+  const handle = await directory.getFileHandle(name, { create: true });
+  return { handle, remove: () => directory.removeEntry(name) };
+}
+
 $("rom-export").addEventListener("change", render);
 $("dump-rom").addEventListener("click", () => run(async signal => {
   const port = link, target = header;
@@ -449,21 +493,37 @@ $("dump-rom").addEventListener("click", () => run(async signal => {
     features.includes("rom_packed") ? OP.romPacked : OP.romBatch;
   // A compound picker filter can make the Windows dialog append the suffix twice.
   const pickerExtension = extension.slice(extension.lastIndexOf("."));
-  const file = await showSaveFilePicker({ suggestedName: `${basename(target)}${extension}`,
-    types: [{ description: "Nintendo DS ROM", accept: { "application/octet-stream": [pickerExtension] } }] });
-  if (!equal(target.bytes, (await readHeader(port)).bytes)) throw new Error("The cartridge changed.");
-  const writer = await file.createWritable();
-  const started = performance.now();
+  const name = `${basename(target)}${extension}`;
+  let temporary, writer;
+  let downloadReady = false;
   try {
+    const file = filePickerAvailable ? await showSaveFilePicker({ suggestedName: name,
+      types: [{ description: "Nintendo DS ROM", accept: { "application/octet-stream": [pickerExtension] } }] }) :
+      (temporary = await temporaryRomFile()).handle;
+    signal.throwIfAborted();
+    if (!equal(target.bytes, (await readHeader(port)).bytes)) throw new Error("The cartridge changed.");
+    writer = await file.createWritable();
+    const started = performance.now();
     progress("Reading ROM…", 0, mode === "trimmed" ? target.used : target.nominal, null, started);
     const result = await dumpRom(port, key, target, mode, writer,
       (done, total) => progress("Reading ROM…", done, total, null, started), signal,
       features.includes("rom_batch"), format, dsiKey, batchOpcode);
     await writer.close();
-    activity(`Saved ${file.name} · ${number.format(result.size)} Bytes`, `MD5 ${result.hash}`, false, true);
+    if (temporary) {
+      const completed = await file.getFile();
+      signal.throwIfAborted();
+      if (completed.size !== result.size) throw new Error("The temporary ROM file has an unexpected size.");
+      offerDownload(name, completed);
+      downloadReady = true;
+      activity(`Ready to save · ${name} · ${number.format(result.size)} Bytes`, `MD5 ${result.hash}`, false, true);
+    } else {
+      activity(`Saved ${file.name} · ${number.format(result.size)} Bytes`, `MD5 ${result.hash}`, false, true);
+    }
   } catch (error) {
-    try { await writer.abort(); } catch {}
+    try { await writer?.abort(); } catch {}
     throw error;
+  } finally {
+    if (temporary && !downloadReady) await temporary.remove().catch(() => {});
   }
 }, { cancellable: true }));
 
@@ -488,10 +548,11 @@ async function verifyBackupFile(handle, backup) {
 $("backup-save").addEventListener("click", () => run(async signal => {
   const port = link, target = header;
   const checkSize = canCheckSaveSize();
-  const file = await showSaveFilePicker({
-    suggestedName: `${basename(target)}${checkSize ? ".diagnostic" : ""}.sav`,
+  const name = `${basename(target)}${checkSize ? ".diagnostic" : ""}.sav`;
+  const file = filePickerAvailable ? await showSaveFilePicker({
+    suggestedName: name,
     types: [{ description: "Nintendo DS Save", accept: { "application/octet-stream": [".sav"] } }],
-  });
+  }) : null;
   signal.throwIfAborted();
   const profile = checkSize ? await probeSave(port, target, 4) : save;
   const started = performance.now();
@@ -499,6 +560,11 @@ $("backup-save").addEventListener("click", () => run(async signal => {
   const result = await backupSave(port, target, profile,
     (done, total) => progress("Reading save…", done, total, null, started), signal, { key, dsiKey });
   signal.throwIfAborted();
+  if (!file) {
+    offerDownload(name, new Blob([result.bytes], { type: "application/octet-stream" }));
+    activity(`Ready to save · ${name}`, `MD5 ${result.hash}`, false, true);
+    return;
+  }
   await writeFile(file, result.bytes);
   await verifyBackupFile(file, result);
   activity(`Saved ${file.name} and verified it byte for byte.`, `MD5 ${result.hash}`, false, true);
@@ -567,16 +633,16 @@ $("restore-file").addEventListener("change", event => {
 window.addEventListener("beforeunload", event => {
   if (active?.cancellable) event.preventDefault();
 });
-if (!serialAvailable || !filePickerAvailable) {
+if (!serialAvailable || !romExportAvailable) {
   let message;
   if (!window.isSecureContext) {
     message = "Open the HTTPS version of Pico DS Dumper in desktop Chrome to connect and save files.";
-  } else if (!serialAvailable && !filePickerAvailable) {
-    message = "This browser doesn’t support the Web Serial API or file saving. Use desktop Chrome.";
+  } else if (!serialAvailable && !romExportAvailable) {
+    message = "This browser doesn’t support the Web Serial API or ROM export. Use desktop Chrome.";
   } else if (!serialAvailable) {
     message = "This browser doesn’t support the Web Serial API. Use desktop Chrome.";
   } else {
-    message = "This browser can’t save ROM dumps or cartridge backups. Open Pico DS Dumper in desktop Chrome.";
+    message = "This browser can’t export ROM dumps. Use desktop Chrome for ROM export.";
   }
   set("support", message);
   $("support").hidden = false;

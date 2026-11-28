@@ -326,6 +326,7 @@ label { color: var(--muted); font-size: .78rem; }
 }
 .activity { margin-top: 12px; }
 #cancel { margin-inline-start: auto; }
+.export-download { color: light-dark(#285778, #b9d6e7); font-size: .83rem; }
 .activity .detail { font: .79rem/1.45 "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; }
 .activity[data-error="true"] { border-color: var(--error); }
 .activity[data-error="true"] #activity { color: var(--error); }
