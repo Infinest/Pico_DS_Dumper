@@ -5,7 +5,7 @@ Read Nintendo DS and DSi cartridges with a Raspberry Pi Pico 2 W and a wired car
 ## Get started
 
 1. Connect a Pico 2 W running the dumper firmware to your computer over USB.
-2. Open [Pico DS Dumper](https://infinest.github.io/Pico_DS_Dumper/) in any browser that supports the [Web Serial API](https://developer.mozilla.org/de/docs/Web/API/Web_Serial_API#browser-kompatibilit%C3%A4t).
+2. Open [Pico DS Dumper](https://infinest.github.io/Pico_DS_Dumper/) in any browser that supports the [Web Serial API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Serial_API#browser_compatibility).
 3. Click **Connect Pico** and select your Pico in the browser's serial port picker.
 4. Use **Choose DS BIOS file** if the DS key is missing. Use **Choose DSi BIOS file** when a game requires the DSi key.
 
