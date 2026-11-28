@@ -568,8 +568,17 @@ window.addEventListener("beforeunload", event => {
   if (active?.cancellable) event.preventDefault();
 });
 if (!serialAvailable || !filePickerAvailable) {
-  set("support", !serialAvailable ? "Open this tool in Chrome over localhost or HTTPS to connect over USB." :
-    "Open this tool in Chrome over localhost or HTTPS to save files to your device.");
+  let message;
+  if (!window.isSecureContext) {
+    message = "Open the HTTPS version of Pico DS Dumper in desktop Chrome to connect and save files.";
+  } else if (!serialAvailable && !filePickerAvailable) {
+    message = "This browser doesn’t support the Web Serial API or file saving. Use desktop Chrome.";
+  } else if (!serialAvailable) {
+    message = "This browser doesn’t support the Web Serial API. Use desktop Chrome.";
+  } else {
+    message = "This browser can’t save ROM dumps or cartridge backups. Open Pico DS Dumper in desktop Chrome.";
+  }
+  set("support", message);
   $("support").hidden = false;
 }
 key = readStoredKey(STORAGE_KEY);
