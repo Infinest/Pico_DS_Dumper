@@ -230,7 +230,7 @@ dd { margin: 3px 0 0; color: var(--ink); font: 400 .75rem/1.35 "Cascadia Mono", 
   color: #fff;
 }
 .tile-icon::before, .tile-icon::after { content: ""; position: absolute; }
-.icon-dsi, .icon-save { --tile-color: light-dark(#47786f, #386b61); }
+.tile-icon-green { --tile-color: light-dark(#47786f, #386b61); }
 .icon-chip::before {
   width: 13px;
   height: 14px;
@@ -241,40 +241,18 @@ dd { margin: 3px 0 0; color: var(--ink); font: 400 .75rem/1.35 "Cascadia Mono", 
   background: repeating-linear-gradient(currentColor 0 2px, transparent 2px 4px) left / 4px 100% no-repeat,
     repeating-linear-gradient(currentColor 0 2px, transparent 2px 4px) right / 4px 100% no-repeat;
 }
-.icon-cartridge::before {
-  width: 18px;
-  height: 21px;
+.icon-file::before {
+  width: 17px;
+  height: 20px;
   background: currentColor;
-  clip-path: polygon(0 0, 73% 0, 100% 24%, 100% 100%, 0 100%);
+  clip-path: path(evenodd, "M0 0H10L17 7V20H0Z M2 2H8V9H15V18H2Z M10 3V7H14Z");
 }
+.icon-cartridge::before { width: 15px; height: 18px; border: 2px solid currentColor; }
 .icon-cartridge::after {
-  width: 12px;
-  height: 14px;
-  bottom: 7px;
-  background:
-    linear-gradient(var(--tile-color), var(--tile-color)) center top / 10px 6px no-repeat,
-    repeating-linear-gradient(90deg, var(--tile-color) 0 1px, transparent 1px 3px) center bottom / 100% 5px no-repeat;
-}
-.icon-rom::before { width: 15px; height: 18px; border: 2px solid currentColor; }
-.icon-rom::after {
   width: 11px;
   height: 4px;
   bottom: 9px;
   background: repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 3px);
-}
-.icon-save::before {
-  width: 13px;
-  height: 16px;
-  border-inline: 2px solid currentColor;
-  border-bottom: 2px solid currentColor;
-  bottom: 8px;
-}
-.icon-save::after {
-  width: 11px;
-  height: 12px;
-  top: 6px;
-  background: currentColor;
-  clip-path: polygon(37% 0, 63% 0, 63% 55%, 100% 55%, 50% 100%, 0 55%, 37% 55%);
 }
 
 .icon-activity::before {
