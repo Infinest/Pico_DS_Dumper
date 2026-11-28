@@ -9,6 +9,7 @@ _Static_assert(NDSC_MAX_PAYLOAD >= CART_HEADER_SIZE + 1, "Header must fit in one
 #endif
 #ifdef NDSCART_ENABLE_ROM
 #include "cart_rom.h"
+#include "key_store.h"
 _Static_assert(NDSC_MAX_PAYLOAD >= CART_HEADER_SIZE + 5, "ROM block must fit in one frame");
 #endif
 #ifdef NDSCART_ENABLE_SAVE
@@ -23,7 +24,7 @@ _Static_assert(NDSC_MAX_PAYLOAD >= CART_HEADER_SIZE + 5, "Save block must fit in
 #define STRINGIFY(x) STRINGIFY_VALUE(x)
 
 static const char info[] =
-    "{\"firmware\":\"0.10.9\",\"board\":\"pico2_w\","
+    "{\"firmware\":\"0.11.0\",\"board\":\"pico2_w\","
     "\"capabilities\":[\"info\",\"bus_status\""
 #ifdef NDSCART_ENABLE_HEADER
     ",\"read_header\",\"read_chip_id\""
@@ -119,6 +120,12 @@ static void handle(uint8_t opcode, uint16_t id, const uint8_t *payload, size_t s
     }
 #endif
 #ifdef NDSCART_ENABLE_ROM
+    if (opcode >= NDSC_KEY_STATUS && opcode <= NDSC_KEY_FORGET) {
+        if (cart_rom_open()) ndsc_reply(opcode, id, NDSC_LOCKED, NULL, 0);
+        else key_store_handle(opcode, id, payload, size);
+        return;
+    }
+    key_store_cancel();
     if (opcode == NDSC_NAND_READ) {
         uint8_t address[4];
         uint32_t block[CART_HEADER_SIZE / 4];
@@ -251,6 +258,7 @@ int main(void) {
 #endif
 #ifdef NDSCART_ENABLE_ROM
             cart_rom_end();
+            key_store_cancel();
 #endif
             continue;
         }

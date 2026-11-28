@@ -1,6 +1,7 @@
 import { OP, BLOCK, ROM_BATCH_BYTES, ROM_REQUEST_WINDOW, DeviceError, addressBytes, checkedBlock, crc32, equal, expectEmpty, hex, join, readBlock, viewOf } from "./protocol.mjs";
 
 export const KEY_BYTES = 0x1048;
+export const PICO_KEY = Symbol("BIOS key on the Pico");
 export const DS_BIOS_CRC32 = 0x1280f0d5;
 export const DSI_BIOS_CRC32 = 0x4316cc42;
 export const hexCRC32 = crc => crc.toString(16).padStart(8, "0").toUpperCase();
@@ -187,6 +188,34 @@ export async function identify(link) {
   return info;
 }
 
+export async function picoKeyStatus(link) {
+  let result;
+  try { result = await link.request(OP.keyStatus); }
+  catch (error) {
+    if (error instanceof DeviceError && error.status === 1) return null;
+    throw error;
+  }
+  if (result.length !== 1 || result[0] & ~3) throw new Error("Invalid Pico BIOS key status.");
+  return result[0];
+}
+
+export async function storePicoKey(link, slot, bytes) {
+  if ((slot !== 0 && slot !== 1) || bytes.length !== KEY_BYTES) throw new Error("Invalid BIOS key table.");
+  for (let offset = 0; offset < bytes.length; offset += BLOCK) {
+    const payload = join(Uint8Array.of(slot, offset & 0xff, offset >>> 8), bytes.subarray(offset, offset + BLOCK));
+    try { await expectEmpty(link, OP.keyWrite, payload); }
+    finally { payload.fill(0); }
+  }
+  const commit = new Uint8Array(5);
+  commit[0] = slot;
+  viewOf(commit).setUint32(1, crc32(bytes), true);
+  await expectEmpty(link, OP.keyCommit, commit);
+}
+
+export function forgetPicoKey(link, slot) {
+  return expectEmpty(link, OP.keyForget, Uint8Array.of(slot));
+}
+
 export async function readHeader(link) {
   return cartridgeHeader(await link.request(OP.header));
 }
@@ -203,11 +232,19 @@ export async function readExtendedHeader(link, header) {
   return { ...header, used, dsi: true, extendedBytes: data };
 }
 
-async function withRom(link, key, header, work, dsiKey) {
+async function withRom(link, key, header, work, dsiKey, decrypt = false) {
   let complete = false;
   try {
-    const ntr = beginPayload(key, header);
-    await expectEmpty(link, OP.romBegin, dsiKey ? join(ntr, beginPayload(dsiKey, header, undefined, true)) : ntr);
+    let payload;
+    if (key === PICO_KEY) {
+      if (dsiKey && dsiKey !== PICO_KEY) throw new Error("Store the DSi BIOS key on the Pico first.");
+      const flags = (dsiKey ? 1 : 0) | (decrypt ? 2 : 0);
+      payload = join(header.bytes.subarray(0x0c, 0x10), Uint8Array.of(flags));
+    } else {
+      const ntr = beginPayload(key, header);
+      payload = dsiKey ? join(ntr, beginPayload(dsiKey, header, undefined, true)) : ntr;
+    }
+    await expectEmpty(link, OP.romBegin, payload);
     const result = await work();
     await expectEmpty(link, OP.romEnd);
     complete = true;
@@ -329,7 +366,9 @@ export async function dumpRom(link, key, header, mode, writable, progress, signa
 
       if (buffered && (buffered === buffer.length || offset >= length)) {
         const chunk = buffer.subarray(0, buffered);
-        if (format === "emulator" && Math.min(offset, length) === buffered) decryptSecureArea(chunk, key, header);
+        if (format === "emulator" && key !== PICO_KEY && Math.min(offset, length) === buffered) {
+          decryptSecureArea(chunk, key, header);
+        }
         hash.update(chunk);
         await writable.write(chunk);
         buffered = 0;
@@ -343,7 +382,7 @@ export async function dumpRom(link, key, header, mode, writable, progress, signa
       length += auth.length;
       progress(length, length);
     }
-  }, header.dsi ? dsiKey : undefined);
+  }, header.dsi ? dsiKey : undefined, format === "emulator");
   signal.throwIfAborted();
   return { size: length, hash: hash.digest() };
 }

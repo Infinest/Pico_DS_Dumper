@@ -11,6 +11,9 @@ include("${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
 
 project(ndscart C CXX ASM)
 set(CMAKE_C_STANDARD 11)
+# Keep the on-device BIOS tables outside the UF2 image and away from the end of flash.
+set(NDSCART_KEY_STORE_OFFSET 0x00300000)
+set(PICO_FLASH_SIZE_BYTES ${NDSCART_KEY_STORE_OFFSET})
 pico_sdk_init()
 
 add_executable(ndscart firmware/main.c firmware/usb_protocol.c)
@@ -38,7 +41,9 @@ if(NDSCART_ENABLE_ROM)
     # Keep the USB descriptor at 64 bytes per packet, staging several packets at once.
     target_compile_definitions(ndscart PRIVATE
         CFG_TUD_CDC_EP_BUFSIZE=1024 CFG_TUD_CDC_RX_BUFSIZE=2048 CFG_TUD_CDC_TX_BUFSIZE=32768)
-    target_sources(ndscart PRIVATE firmware/cart_rom.c firmware/lz4.c)
+    target_sources(ndscart PRIVATE firmware/cart_rom.c firmware/cart_key1.c firmware/key_store.c firmware/lz4.c)
+    target_link_libraries(ndscart PRIVATE hardware_flash pico_flash pico_rand)
+    target_compile_definitions(ndscart PRIVATE NDSCART_KEY_STORE_OFFSET=${NDSCART_KEY_STORE_OFFSET})
     target_compile_definitions(ndscart PRIVATE NDSCART_ENABLE_ROM=1)
 endif()
 if(NDSCART_ENABLE_SAVE)

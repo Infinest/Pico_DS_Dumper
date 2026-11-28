@@ -10,6 +10,7 @@ export const OP = Object.freeze({
   romBegin: 5, romRead: 6, romEnd: 7, saveProbe: 8, saveRead: 9,
   restoreChallenge: 10, restoreArm: 11, restorePage: 12, restoreEnd: 13,
   banner: 14, romBatch: 15, extendedHeader: 16, romPacked: 17, romLz4: 18, restoreResolve: 19, nandRead: 20,
+  keyStatus: 21, keyWrite: 22, keyCommit: 23, keyForget: 24,
 });
 
 const STATUS = [
@@ -19,6 +20,8 @@ const STATUS = [
   "Secure area CRC mismatch.", "KEY2 chip ID mismatch.",
   "Unexpected flash status, write protection, or a timeout waiting for the chip.",
   "Page readback mismatch.",
+  "The required BIOS key is missing from the Pico.",
+  "The Pico could not verify its BIOS key flash storage.",
 ];
 
 export class DeviceError extends Error {

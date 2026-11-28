@@ -1,6 +1,7 @@
 import { OP, SerialLink, crc32, equal } from "./protocol.mjs";
-import { DS_BIOS_CRC32, DSI_BIOS_CRC32, KEY_BYTES, SAVE_PROFILES, backupSave, canRestore, dumpRom,
-  extractDsiKey, extractKey, hexCRC32, identify, md5, probeSave, readBanner, readExtendedHeader, readHeader, resolveSaveGeometry, restoreSave } from "./cartridge.mjs";
+import { DS_BIOS_CRC32, DSI_BIOS_CRC32, KEY_BYTES, PICO_KEY, SAVE_PROFILES, backupSave, canRestore, dumpRom,
+  extractDsiKey, extractKey, forgetPicoKey, hexCRC32, identify, md5, picoKeyStatus, probeSave, readBanner,
+  readExtendedHeader, readHeader, resolveSaveGeometry, restoreSave, storePicoKey } from "./cartridge.mjs";
 
 const $ = id => document.getElementById(id);
 const set = (id, value) => { $(id).textContent = value; };
@@ -101,8 +102,7 @@ function activity(message, detail = "", error = false, retainProgress = false) {
 function setupActivity(message) {
   const connected = Boolean(link && firmware);
   let next = "";
-  if (!connected && !key) next = "Choose your DS BIOS file to continue and connect your Pico.";
-  else if (!connected) next = "Connect your Pico to continue.";
+  if (!connected) next = "Connect your Pico to check its BIOS keys.";
   else if (!key) next = "Choose your DS BIOS file to continue.";
   activity(next ? message + " " + next : message);
 }
@@ -137,8 +137,11 @@ function render() {
   $("setup-status").hidden = ready || !$("setup-status").textContent;
   $("connection-status").dataset.connected = connected;
   set("connection-status", connected ? "USB connected" : "USB disconnected");
-  set("connect", connected ? "Disconnect Pico" : "Connect Pico");
+  $("bios-panel").hidden = !connected;
+  $("connect").hidden = connected;
+  $("disconnect").hidden = !connected;
   $("connect").disabled = Boolean(active) || !serialAvailable;
+  $("disconnect").disabled = Boolean(active);
   $("refresh").disabled = !ready || Boolean(active);
   $("import-ds-bios").disabled = $("import-dsi-bios").disabled = Boolean(active);
   $("forget-ds-bios").disabled = $("forget-dsi-bios").disabled = Boolean(active);
@@ -146,8 +149,8 @@ function render() {
   $("cancel").disabled = Boolean(active?.controller.signal.aborted);
   $("firmware").hidden = !connected;
   set("firmware", connected ? `Pico 2 W · Firmware ${firmware.firmware}` : "No Pico connected");
-  set("ds-bios-status", key ? "DS key saved in this browser." : "Required to use the cartridge tools.");
-  set("dsi-bios-status", dsiKey ? "DSi key saved in this browser." : "Also required when dumping DSi-enhanced ROMs.");
+  set("ds-bios-status", biosStatus(0, key, "Required to use the cartridge tools."));
+  set("dsi-bios-status", biosStatus(1, dsiKey, "Also required when dumping DSi-enhanced ROMs."));
   $("import-ds-bios").hidden = Boolean(key);
   $("import-dsi-bios").hidden = Boolean(dsiKey);
   $("forget-ds-bios").hidden = !key;
@@ -242,8 +245,47 @@ function keepKey(storageKey, bytes) {
   try {
     localStorage.setItem(storageKey, JSON.stringify({ data: btoa(String.fromCharCode(...bytes)), crc: crc32(bytes) }));
   } catch {
-    bytes.fill(0);
     throw new Error("Chrome could not save the decryption key. Allow site data storage and import the BIOS again.");
+  }
+}
+
+function biosStatus(slot, current, missing) {
+  const name = slot === 0 ? "DS" : "DSi";
+  if (!current) return missing;
+  if (current === PICO_KEY) return `${name} key saved on the Pico.`;
+  return `${name} key saved in this browser.`;
+}
+
+function setBiosKey(slot, value) {
+  const previous = slot === 0 ? key : dsiKey;
+  if (previous instanceof Uint8Array) previous.fill(0);
+  if (slot === 0) key = value;
+  else dsiKey = value;
+}
+
+function clearPicoKeys() {
+  if (key === PICO_KEY) setBiosKey(0, null);
+  if (dsiKey === PICO_KEY) setBiosKey(1, null);
+}
+
+async function synchronizeBiosKeys(candidate, info) {
+  const keys = [key, dsiKey];
+  const storageKeys = [STORAGE_KEY, DSI_STORAGE_KEY];
+  let mask = await picoKeyStatus(candidate);
+  info.keyStorage = mask !== null;
+  if (info.keyStorage) {
+    for (const [slot, bytes] of keys.entries()) {
+      if (bytes instanceof Uint8Array && !(mask & (1 << slot))) {
+        await storePicoKey(candidate, slot, bytes);
+        mask |= 1 << slot;
+      }
+    }
+    for (const [slot, storageKey] of storageKeys.entries()) {
+      if (mask & (1 << slot)) {
+        try { localStorage.removeItem(storageKey); } catch {}
+      }
+      setBiosKey(slot, mask & (1 << slot) ? PICO_KEY : null);
+    }
   }
 }
 
@@ -300,19 +342,22 @@ async function refreshCartridge() {
   else activity("Header and logo CRCs verified.");
 }
 
+$("disconnect").addEventListener("click", () => run(async () => {
+  const current = link;
+  if (!current) return;
+  link = firmware = null;
+  clearPicoKeys();
+  clearCartridge();
+  await current.close();
+  setupActivity("Pico disconnected.");
+}));
+
 $("connect").addEventListener("click", () => run(async () => {
-  if (link) {
-    const current = link;
-    link = firmware = null;
-    clearCartridge();
-    await current.close();
-    setupActivity("Pico disconnected.");
-    return;
-  }
   const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2e8a, usbProductId: 0x0009 }] });
   const candidate = new SerialLink(port, error => {
     if (link !== candidate) return;
     link = firmware = null;
+    clearPicoKeys();
     clearCartridge();
     active?.controller.abort(new Error("Pico disconnected. Check the USB connection."));
     void candidate.close();
@@ -320,8 +365,11 @@ $("connect").addEventListener("click", () => run(async () => {
     render();
   });
   await candidate.open();
-  try { firmware = await identify(candidate); }
-  catch (error) { await candidate.close(); throw error; }
+  try {
+    const info = await identify(candidate);
+    await synchronizeBiosKeys(candidate, info);
+    firmware = info;
+  } catch (error) { await candidate.close(); throw error; }
   link = candidate;
   if (key) await refreshCartridge();
   else setupActivity("Pico connected.");
@@ -341,6 +389,8 @@ $("cancel").addEventListener("click", () => {
 });
 for (const type of ["ds", "dsi"]) {
   const dsi = type === "dsi";
+  const slot = Number(dsi);
+  const storageKey = dsi ? DSI_STORAGE_KEY : STORAGE_KEY;
   const input = $(`${type}-bios-file`);
   set(`${type}-bios-crc`, hexCRC32(dsi ? DSI_BIOS_CRC32 : DS_BIOS_CRC32));
   $(`import-${type}-bios`).addEventListener("click", () => input.click());
@@ -349,34 +399,41 @@ for (const type of ["ds", "dsi"]) {
     input.value = "";
     if (!file) return;
     void run(async () => {
+      const port = link;
+      if (!port) return;
       const extract = dsi ? extractDsiKey : extractKey;
       const bios = new Uint8Array(await file.arrayBuffer());
+      let bytes;
+      let location;
       try {
-        const bytes = extract(bios);
-        keepKey(dsi ? DSI_STORAGE_KEY : STORAGE_KEY, bytes);
-        if (dsi) {
-          dsiKey?.fill(0);
-          dsiKey = bytes;
+        if (link !== port) return;
+        bytes = extract(bios);
+        if (firmware?.keyStorage) {
+          await storePicoKey(port, slot, bytes);
+          if (link !== port) return;
+          setBiosKey(slot, PICO_KEY);
+          location = "saved on the Pico";
         } else {
-          key?.fill(0);
-          key = bytes;
+          keepKey(storageKey, bytes);
+          setBiosKey(slot, bytes);
+          bytes = null;
+          location = "saved in this browser";
         }
-      } finally { bios.fill(0); }
+      } finally {
+        bytes?.fill(0);
+        bios.fill(0);
+      }
       if (key && link && firmware) await refreshCartridge();
-      else setupActivity(dsi ? "DSi key saved." : "DS key saved.");
+      else setupActivity(`${dsi ? "DSi" : "DS"} key ${location}.`);
     });
   });
-  $(`forget-${type}-bios`).addEventListener("click", () => run(() => {
-    localStorage.removeItem(dsi ? DSI_STORAGE_KEY : STORAGE_KEY);
-    if (dsi) {
-      dsiKey?.fill(0);
-      dsiKey = null;
-    } else {
-      key?.fill(0);
-      key = null;
-      clearCartridge();
-    }
-    setupActivity(dsi ? "DSi key removed from this browser." : "DS key removed from this browser.");
+  $(`forget-${type}-bios`).addEventListener("click", () => run(async () => {
+    const current = dsi ? dsiKey : key;
+    if (current === PICO_KEY) await forgetPicoKey(link, slot);
+    try { localStorage.removeItem(storageKey); } catch {}
+    setBiosKey(slot, null);
+    if (!dsi) clearCartridge();
+    setupActivity(`${dsi ? "DSi" : "DS"} key removed.`);
   }));
 }
 

@@ -21,7 +21,7 @@
             <label><input type="radio" name="theme" value="light"><span>Light</span></label>
             <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
           </fieldset>
-          <button id="connect" class="primary connect" type="button">Connect Pico</button>
+          <button id="disconnect" class="primary connect" type="button" hidden>Disconnect Pico</button>
           <div class="usb-status">
             <span id="connection-status" class="connection" role="status">USB disconnected</span>
             <p id="firmware" hidden></p>
@@ -34,7 +34,9 @@
         <p id="support" class="screen-note" role="status" hidden></p>
         <p id="setup-status" class="screen-note" role="status" hidden></p>
 
-        <section class="bios" aria-labelledby="setup-title">
+        <button id="connect" class="primary" type="button">Connect Pico</button>
+
+        <section id="bios-panel" class="bios" aria-labelledby="setup-title" hidden>
           <h2 id="setup-title" class="menu-heading">BIOS files</h2>
           <div class="tile-grid">
             <section class="tile" aria-labelledby="ds-bios-title">

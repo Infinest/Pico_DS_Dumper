@@ -3,6 +3,8 @@
 #include <string.h>
 #include "pico/stdlib.h"
 #include "board_config.h"
+#include "cart_key1.h"
+#include "key_store.h"
 
 enum {
     HEADER_AREA = 0x1000, SECURE_START = 0x4000, MAIN_START = 0x8000,
@@ -214,7 +216,7 @@ static enum ndsc_status secure_phase(const uint8_t *payload, const uint8_t *head
     return main_id == chip_id ? NDSC_OK : NDSC_KEY2_ID_MISMATCH;
 }
 
-static enum ndsc_status start(const uint8_t *payload, size_t size) {
+static enum ndsc_status start(const uint8_t *payload, size_t size, const uint8_t *decrypt_key) {
     const uint8_t *header = (const uint8_t *)header_area;
     const uint8_t id_command[8] = {0x90};
     uint32_t chip_id;
@@ -268,18 +270,36 @@ static enum ndsc_status start(const uint8_t *payload, size_t size) {
         twl_session = true;
         length = nominal;
     }
+    if (decrypt_key && ((arm9 & 7) || arm9 > MAIN_START - 0x800 ||
+        !cart_key1_decrypt_area(decrypt_key, header + 0x0c, secure_area + arm9 - SECURE_START))) {
+        return NDSC_SECURE_MISMATCH;
+    }
     rom_length = length;
     return NDSC_OK;
 }
 
 enum ndsc_status cart_rom_begin(const uint8_t *payload, size_t size) {
+    uint8_t generated[CART_ROM_TWL_BEGIN_SIZE];
+    const uint8_t *decrypt_key = NULL;
+    if (size == 5) {
+        const uint8_t flags = payload[4];
+        if (flags & ~3u) return NDSC_INVALID;
+        const uint8_t *ds = key_store_get(CART_KEY_DS);
+        const uint8_t *dsi = (flags & 1) ? key_store_get(CART_KEY_DSI) : NULL;
+        if (!ds || ((flags & 1) && !dsi)) return NDSC_KEY_MISSING;
+        cart_key1_begin_payload(ds, payload, false, generated);
+        if (dsi) cart_key1_begin_payload(dsi, payload, true, generated + CART_ROM_BEGIN_SIZE);
+        if (flags & 2) decrypt_key = ds;
+        payload = generated;
+        size = dsi ? CART_ROM_TWL_BEGIN_SIZE : CART_ROM_BEGIN_SIZE;
+    }
     if ((size != CART_ROM_BEGIN_SIZE && size != CART_ROM_TWL_BEGIN_SIZE) || payload[7] != 0x3c ||
         (size == CART_ROM_TWL_BEGIN_SIZE &&
          (payload[CART_ROM_BEGIN_SIZE + 7] != 0x3d || memcmp(payload, payload + CART_ROM_BEGIN_SIZE, 4)))) {
         return NDSC_INVALID;
     }
     cart_rom_end();
-    enum ndsc_status status = start(payload, size);
+    enum ndsc_status status = start(payload, size, decrypt_key);
     if (status != NDSC_OK) cart_rom_end();
     return status;
 }

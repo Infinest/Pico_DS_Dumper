@@ -27,7 +27,7 @@ static uint32_t get32(const uint8_t *p) {
     return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static uint32_t crc32(const uint8_t *p, size_t count) {
+uint32_t ndsc_crc32(const uint8_t *p, size_t count) {
     static const uint32_t table[16] = {
         0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
         0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
@@ -62,7 +62,7 @@ void ndsc_feed(uint8_t byte, ndsc_handler handler) {
                 if (used < frame_size) {
                     return;
                 }
-                if (get32(rx + end) == crc32(rx, end)) {
+                if (get32(rx + end) == ndsc_crc32(rx, end)) {
                     handler(rx[5], get16(rx + 6), rx + HEADER_SIZE, payload);
                     used -= frame_size;
                     memmove(rx, rx + frame_size, used);
@@ -156,7 +156,7 @@ static void reply(uint8_t opcode, uint16_t id, enum ndsc_status status,
     tx[8] = (uint8_t)payload;
     tx[9] = (uint8_t)(payload >> 8);
     size_t end = HEADER_SIZE + payload;
-    uint32_t crc = crc32(tx, end);
+    uint32_t crc = ndsc_crc32(tx, end);
     for (unsigned i = 0; i < CRC_SIZE; ++i) {
         tx[end + i] = (uint8_t)(crc >> (i * 8));
     }
