@@ -411,13 +411,19 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
         evidence[8] = active_profile = 18;
         return NDSC_OK;
     }
+    const bool header_infrared = header[0x0c] == 'I';
+    const bool rom_id_infrared = (rom_id[2] & 1) != 0;
     if (!valid_cartridge_header(header) || (rom_id[3] & 0x18) ||
         (header[0x12] == 3 && !(rom_id[3] & 0x40)) ||
-        (header[0x0c] == 'I' && !(rom_id[2] & 1)) || !memcmp(header + 0x0c, "UZP", 3)) {
+        !memcmp(header + 0x0c, "UZP", 3)) {
         return NDSC_UNSUPPORTED_CART;
     }
 
-    infrared = (rom_id[2] & 1) != 0;
+    /* IR games use the Ixxx header class. If only the ROM ID claims IR,
+     * identify the direct-SPI device before sending 03h, which would be
+     * a RAM write on a real IR bridge without the prefix. */
+    infrared = header_infrared;
+
     uint8_t ids[2][9];
     for (unsigned i = 0; i < 2; ++i) {
         uint8_t *sample = evidence + i * 4;
@@ -473,6 +479,7 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
             for (unsigned i = 0; i < 2; ++i) memcpy(evidence + i * 4 + 1, ids[i] + 6, 3);
         }
     }
+    if (rom_id_infrared && !infrared && !active_profile) return NDSC_OK;
     uint8_t width = active_profile ? 0 : observed_address_width();
     if (explorers_of_sky && width == 3 && floating_id && (evidence[0] == 0 || evidence[0] == 2)) {
         active_profile = 5;
