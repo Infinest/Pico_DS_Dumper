@@ -147,10 +147,6 @@
               </div>
               <div class="tile-body">
                 <p id="save-status">Checking the save chip.</p>
-                <div id="save-profile-controls" class="save-profile" hidden>
-                  <label for="save-profile">Read-only save profile</label>
-                  <select id="save-profile"><option value="0">Auto-detect</option></select>
-                </div>
                 <div class="action-row">
                   <button id="backup-save" class="primary" type="button" disabled>Back up save</button>
                   <button id="restore-pick" type="button" disabled>Restore save</button>
@@ -169,7 +165,7 @@
     <form method="dialog">
       <h2 id="restore-title" class="screen-bar">Overwrite the save?</h2>
       <div class="dialog-body">
-        <p id="restore-warning">The current save on the cartridge will be lost when you write the selected file. Please back up any existing data if you still need it.</p>
+        <p id="restore-warning">The selected file will replace the current save on the cartridge.</p>
         <p id="restore-power">Keep the Pico connected while writing. Losing power can corrupt the save.</p>
         <div class="action-row">
           <button type="submit" value="cancel" autofocus>Cancel</button>

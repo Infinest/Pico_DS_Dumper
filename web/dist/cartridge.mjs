@@ -26,6 +26,10 @@ export const SAVE_PROFILES = Object.freeze({
   17: { profile: "nand-64m", size: 64 * 1024 * 1024, nand: true, sectorSize: 2048 },
   18: { profile: "bluetooth-32k", size: 32 * 1024, bluetooth: true },
   19: { profile: "nand-128m", size: 128 * 1024 * 1024, nand: true, readOnly: true },
+  20: { profile: "spi-24k", size: 24 * 1024, addressBytes: 2 },
+  21: { profile: "spi-40k", size: 40 * 1024, addressBytes: 2 },
+  22: { profile: "spi-48k", size: 48 * 1024, addressBytes: 2 },
+  23: { profile: "spi-56k", size: 56 * 1024, addressBytes: 2 },
 });
 const CHIPS = {
   "621600": { number: 1, name: "LE25FW203A", writable: true },
@@ -387,11 +391,19 @@ export async function dumpRom(link, key, header, mode, writable, progress, signa
   return { size: length, hash: hash.digest() };
 }
 
+const COMPARE_64K = 0x44;
+const MIRROR_PROFILES = [3, 13, 20, 7, 21, 22, 23, 4];
+const MIRROR_STEP = 8 * 1024;
+const MIRROR_WORD_BYTES = 4;
+
 export async function probeSave(link, header, requested = 0) {
   if (!equal((await readHeader(link)).bytes, header.bytes)) throw new Error("The cartridge changed.");
   const unknown = { profile: null, status: "", id: null, size: null, evidence: null, canSelect: false };
   let data;
-  try { data = await link.request(OP.saveProbe, requested ? Uint8Array.of(requested) : undefined); }
+  try {
+    const payload = requested ? Uint8Array.of(requested) : undefined;
+    data = await link.request(OP.saveProbe, payload, requested === COMPARE_64K ? 6000 : undefined);
+  }
   catch (error) {
     if (error instanceof DeviceError && error.status === 5) return unknown;
     throw error;
@@ -418,6 +430,7 @@ export async function probeSave(link, header, requested = 0) {
   const resolved = Boolean(data[8] & 0x40);
   const experimental = Boolean(data[8] & 0x80);
   const geometry = SAVE_PROFILES[number], chip = CHIPS[id];
+  const capacityVerified = requested === COMPARE_64K && data[8] === 0x84;
   if (geometry?.bluetooth) {
     if (!/^UZP[JIPSDF]$/.test(header.code) || data.subarray(0, 8).some(Boolean) || experimental || resolved) {
       throw new Error("Inconsistent Bluetooth cartridge profile.");
@@ -431,17 +444,33 @@ export async function probeSave(link, header, requested = 0) {
     }
     return { ...geometry, number, requested: 0, chip: "Cartridge NAND", evidence, status, writable: !geometry.readOnly };
   }
-  const coherent = experimental ? canSelect && !resolved && number === requested :
-    resolved ? floatingId && data[0] === 0 && [3, 4, 7, 13].includes(number) :
+  const coherent = experimental ? canSelect && !resolved &&
+    (capacityVerified ? floatingId && data[0] === 0 : number === requested) :
+    resolved ? floatingId && data[0] === 0 && MIRROR_PROFILES.includes(number) :
     number === 2 ? floatingId && (data[0] & 0xf0) === 0xf0 :
       explorersOfSky || (stableId && (chip?.number === number || (number === 12 && id === "c22017")));
   if (!idle || !geometry || !coherent) throw new Error("Inconsistent save chip profile.");
   return { ...geometry, ...(chip?.sectorSize && { sectorSize: chip.sectorSize }),
     ...(chip?.restoreFirmware && { restoreFirmware: chip.restoreFirmware }),
-    number: data[8], requested, chip: resolved ? "SPI EEPROM/FRAM" : experimental ? geometry.label : chip?.name ?? geometry.label,
-    id: observedId, status, evidence, experimental, canSelect: experimental && canSelect,
-    canResolve: experimental && geometry.addressBytes === 2 && floatingId && data[0] === 0,
+    number: data[8], requested, chip: resolved || capacityVerified ? "SPI EEPROM/FRAM" : experimental ? geometry.label : chip?.name ?? geometry.label,
+    id: observedId, status, evidence, experimental: experimental && !capacityVerified,
+    ...(capacityVerified && { capacityVerified, readOnly: true }),
+    canSelect: experimental && !capacityVerified && canSelect,
+    canResolve: experimental && !capacityVerified && geometry.addressBytes === 2 && floatingId && data[0] === 0,
     writable: resolved || (explorersOfSky && idle) || (!experimental && (number === 2 ? data[0] === 0xf0 : (Boolean(chip?.writable) || number === 12 || (number === 14 && header.code.startsWith("VAA"))) && data[0] === 0)) };
+}
+
+export function canCompareSaveCapacity(save, firmware) {
+  return !save?.profile && save?.canSelect && save.evidence?.pullUp === "00ffffff" &&
+    save.evidence?.pullDown === "00000000" && firmware.capabilities.includes("save_profiles") &&
+    firmware.firmware.localeCompare("0.11.5", "en", { numeric: true }) >= 0;
+}
+
+export async function detectSave(link, header, firmware) {
+  const save = await probeSave(link, header);
+  if (!canCompareSaveCapacity(save, firmware)) return save;
+  const result = await probeSave(link, header, COMPARE_64K);
+  return result.capacityVerified ? result : save;
 }
 
 export function canRestore(header, save, extended = true) {
@@ -479,7 +508,7 @@ async function readSaveBlocks(link, save, progress, signal) {
   return bytes;
 }
 
-export async function backupSave(link, header, save, progress, signal, keys) {
+export async function readVerifiedSave(link, header, save, progress, signal, keys) {
   const romKeys = keys && { ...keys, header };
   await verifyProfile(link, header, save);
   const first = await readSave(link, save, (done, total) => progress(done, total * 2), signal, romKeys);
@@ -487,36 +516,62 @@ export async function backupSave(link, header, save, progress, signal, keys) {
   const second = await readSave(link, save, (done, total) => progress(total + done, total * 2), signal, romKeys);
   await verifyProfile(link, header, save);
   if (!equal(first, second)) throw new Error("The two save reads differ.");
-  const hash = md5(first);
-  return { bytes: first, hash, metadata: {
+  return first;
+}
+
+export async function backupSave(link, header, save, progress, signal, keys) {
+  const bytes = await readVerifiedSave(link, header, save, progress, signal, keys);
+  const hash = md5(bytes);
+  return { bytes, hash, metadata: {
     game_code: header.code, rom_revision: header.revision, chip: save.chip,
     backup_profile: save.profile, jedec_id: save.id?.toUpperCase() ?? null, address_bytes: save.addressBytes,
-    backup_size: first.length, independent_reads: 2, md5: hash, experimental: save.experimental,
+    backup_size: bytes.length, independent_reads: 2, md5: hash, experimental: save.experimental,
+    ...(save.capacityVerified && { capacity_source: "read-only mirror comparison" }),
     created_at: new Date().toISOString(), evidence: save.evidence,
   } };
 }
 
-export async function resolveSaveGeometry(link, header, profile, backup, signal) {
-  if (profile.number !== 0x84 || backup.length !== profile.size) throw new Error("Invalid diagnostic backup.");
+export async function resolveSaveGeometry(link, header, profile, snapshot, signal, fourByteTest) {
+  if (profile.number !== 0x84 || snapshot.length !== profile.size) throw new Error("Invalid save snapshot.");
   await verifyProfile(link, header, profile);
-  if (!equal(backup, await readSave(link, profile, () => {}, signal))) {
-    throw new Error("The save changed after the diagnostic backup.");
+  if (!equal(snapshot, await readSave(link, profile, () => {}, signal))) {
+    throw new Error("The save changed before the size test.");
   }
-  const originals = Uint8Array.from([0x1fff, 0x3fff, 0x7fff, 0xffff], offset => backup[offset]);
+  let originals;
+  if (fourByteTest) {
+    originals = new Uint8Array(MIRROR_PROFILES.length * MIRROR_WORD_BYTES);
+    for (let i = 0; i < MIRROR_PROFILES.length; ++i) {
+      const end = (i + 1) * MIRROR_STEP;
+      originals.set(snapshot.subarray(end - MIRROR_WORD_BYTES, end), i * MIRROR_WORD_BYTES);
+    }
+  } else {
+    originals = Uint8Array.from([0x1fff, 0x3fff, 0x7fff, 0xffff], offset => snapshot[offset]);
+  }
   signal.throwIfAborted();
   let verified = false;
   try {
     const token = await link.request(OP.restoreChallenge, Uint8Array.of(4));
     if (token.length !== 8) throw new Error("Invalid write authorization.");
+    signal.throwIfAborted();
     await expectEmpty(link, OP.restoreArm, token);
+    signal.throwIfAborted();
     const result = await link.request(OP.restoreResolve, join(token, originals), 6000);
-    if (result.length !== 1 || ![3, 4, 7, 13].includes(result[0])) throw new Error("Invalid detected save size.");
-    await verifyProfile(link, header, profile);
-    if (!equal(backup, await readSave(link, profile, () => {}, signal))) {
-      throw new Error("The full save readback differs from the diagnostic backup.");
+    const supported = fourByteTest ? MIRROR_PROFILES : [3, 4, 7, 13];
+    if (result.length !== 1 || !supported.includes(result[0]) ||
+        (profile.capacityVerified && SAVE_PROFILES[result[0]].size !== profile.size)) {
+      throw new Error("Invalid detected save size.");
     }
+    await verifyProfile(link, header, profile);
+    const verificationSignal = new AbortController().signal;
+    if (!equal(snapshot, await readSave(link, profile, () => {}, verificationSignal))) {
+      throw new Error("The full save readback differs from the original data.");
+    }
+    signal.throwIfAborted();
     const save = await probeSave(link, header);
     if (save.number !== (0x40 | result[0])) throw new Error("Could not confirm the detected save size.");
+    if (!equal(snapshot.subarray(save.size), snapshot.subarray(0, snapshot.length - save.size))) {
+      throw new Error("The original save data does not mirror at the detected size.");
+    }
     verified = true;
     return save;
   } finally {
@@ -532,13 +587,14 @@ export function changedPages(previous, desired) {
   return pages;
 }
 
-export async function restoreSave(link, header, save, desired, progress, signal, keys) {
+export async function restoreSave(link, header, save, desired, progress, signal, keys, original) {
   const romKeys = keys && { ...keys, header };
   if (!canRestore(header, save) || desired.length !== save.size) {
     throw new Error("Invalid restore profile or save file size.");
   }
   await verifyProfile(link, header, save);
   const current = await readSave(link, save, () => {}, signal, romKeys);
+  if (original && !equal(current, original)) throw new Error("The save changed after the size test.");
   const pages = changedPages(current, desired);
   if (save.readOnlyTail && pages.at(-1) >= save.size - save.readOnlyTail) {
     throw new Error("This file changes the cartridge’s read-only NAND region.");

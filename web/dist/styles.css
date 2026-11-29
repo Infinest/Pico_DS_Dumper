@@ -307,7 +307,7 @@ button:disabled { opacity: .56; cursor: default; }
 .quiet:hover:not(:disabled) { background: light-dark(#e6ebee, #304450); }
 :focus-visible { outline: 2px dashed var(--focus); outline-offset: 3px; }
 
-.rom-controls, .save-profile { display: grid; gap: 5px; max-width: 100%; }
+.rom-controls { display: grid; gap: 5px; max-width: 100%; }
 .rom-controls { width: 100%; }
 label { color: var(--muted); font-size: .78rem; }
 #rom-export { width: 100%; }

@@ -17,7 +17,7 @@ static uint8_t active_profile;
 static bool infrared;
 static bool bluetooth;
 static bool keep_reset_released;
-enum { IR_BRIDGE_DELAY_US = 63 };
+enum { IR_BRIDGE_DELAY_US = 63, SAVE_CAPACITY_STEP = 8u * 1024u };
 #ifdef NDSCART_ENABLE_RESTORE
 typedef struct {
     uint8_t opcode;
@@ -34,6 +34,7 @@ static const write_geometry flash_write = {.opcode = 0x0a, .chunk_size = CART_SA
 static const write_geometry fram_write = {.opcode = 0x02, .chunk_size = CART_SAVE_PAGE_SIZE};
 static const write_geometry small_eeprom_write = {.opcode = 0x02, .ready_status = 0xf0, .chunk_size = 16};
 static const write_geometry mirrored_write = {.opcode = 0x02, .chunk_size = 16};
+static const write_geometry resolved_write = {.opcode = 0x02, .chunk_size = CART_SAVE_MIRROR_WORD_BYTES};
 static uint8_t resolved_profile;
 static uint8_t resolved_header[CART_HEADER_SIZE];
 static uint8_t resolved_id[CART_ID_SIZE];
@@ -174,6 +175,10 @@ static const save_profile save_profiles[] = {
     {13, 2, 16u * 1024u}, /* Mirrored SPI EEPROM/FRAM */
     {14, 3, 8192u * 1024u}, /* M25P64 with 64 KiB sectors */
     {18, 0, 32u * 1024u}, /* BCM2070B0 Bluetooth cartridge */
+    {20, 2, 24u * 1024u}, /* Verified by the mirror test only */
+    {21, 2, 40u * 1024u},
+    {22, 2, 48u * 1024u},
+    {23, 2, 56u * 1024u},
 };
 
 static const save_profile *profile_for(uint8_t number) {
@@ -370,10 +375,37 @@ static bool bt_known_header(const uint8_t header[CART_HEADER_SIZE]) {
     return false;
 }
 
+/* A device with this capacity would mirror each tested address pair. */
+static enum ndsc_status compare_save_ranges(const save_profile *profile, uint32_t distance, bool *distinct) {
+    uint8_t lower[128], upper[sizeof lower];
+    const uint32_t remaining = profile->capacity - distance;
+    const uint32_t length = distance < remaining ? distance : remaining;
+    *distinct = false;
+    for (uint32_t offset = 0; offset < length; offset += sizeof lower) {
+        if (!read_memory(profile, offset, lower, sizeof lower, true) ||
+            !read_memory(profile, offset + distance, upper, sizeof upper, true)) {
+            return NDSC_BUS_ERROR;
+        }
+        for (size_t i = 0; i < sizeof lower; ++i) {
+            if (lower[i] == upper[i]) continue;
+            uint8_t low, high;
+            if (!read_memory(profile, offset + i, &low, 1, false) ||
+                !read_memory(profile, offset + distance + i, &high, 1, false) ||
+                low != lower[i] || high != upper[i]) {
+                return NDSC_BUS_ERROR;
+            }
+            *distinct = true;
+            return NDSC_OK;
+        }
+    }
+    return NDSC_OK;
+}
+
 enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CART_SAVE_EVIDENCE]) {
     cart_save_forget();
-    const save_profile *requested = profile_for(requested_profile);
-    if (requested_profile && !requested) return NDSC_INVALID;
+    const bool compare_capacity = requested_profile == CART_SAVE_PROBE_COMPARE_64K;
+    const save_profile *requested = profile_for(compare_capacity ? 4 : requested_profile);
+    if (requested_profile && (!requested || (requested_profile >= 20 && requested_profile <= 23))) return NDSC_INVALID;
     uint8_t header[CART_HEADER_SIZE];
     uint8_t rom_id[CART_ID_SIZE];
     if (!cart_read_header(header) || !cart_read_id(rom_id)) {
@@ -481,6 +513,18 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
     }
     if (rom_id_infrared && !infrared && !active_profile) return NDSC_OK;
     uint8_t width = active_profile ? 0 : observed_address_width();
+    if (compare_capacity) {
+        if (infrared || width != 2 || !floating_id || evidence[0] != 0) return NDSC_OK;
+        /* Exclude every smaller 8 KiB multiple before accepting the full range. */
+        for (uint32_t distance = SAVE_CAPACITY_STEP; distance < requested->capacity; distance += SAVE_CAPACITY_STEP) {
+            bool distinct;
+            enum ndsc_status status = compare_save_ranges(requested, distance, &distinct);
+            if (status != NDSC_OK || !distinct) return status;
+        }
+        active_profile = requested->number | CART_SAVE_EXPERIMENTAL;
+        evidence[8] = active_profile;
+        return NDSC_OK;
+    }
     if (explorers_of_sky && width == 3 && floating_id && (evidence[0] == 0 || evidence[0] == 2)) {
         active_profile = 5;
 #ifdef NDSCART_ENABLE_RESTORE
@@ -490,10 +534,10 @@ enum ndsc_status cart_save_probe(uint8_t requested_profile, uint8_t evidence[CAR
         return NDSC_OK;
     }
 #ifdef NDSCART_ENABLE_RESTORE
-    mirror_candidate = width == 2 && floating_id && evidence[0] == 0;
+    mirror_candidate = !infrared && width == 2 && floating_id && evidence[0] == 0;
     if (mirror_candidate && resolved_profile && !requested_profile) {
         active_profile = resolved_profile | CART_SAVE_RESOLVED;
-        active_write = &mirrored_write;
+        active_write = &resolved_write;
         evidence[8] = active_profile;
         return NDSC_OK;
     }
@@ -665,54 +709,81 @@ bool cart_save_can_resolve(void) {
     return mirror_candidate && active_profile == (4 | CART_SAVE_EXPERIMENTAL);
 }
 
-/* The browser supplies the original bytes from a verified 64 KiB backup. */
+/* The four-byte word ends on an 8 KiB boundary and stays inside one page. */
+enum { MIRROR_WORD_ADDRESS = SAVE_CAPACITY_STEP - CART_SAVE_MIRROR_WORD_BYTES };
+
+static enum ndsc_status sample_mirror_words(const save_profile *profile, const uint8_t *originals,
+                                             const uint8_t *pattern, uint8_t *mirrors) {
+    *mirrors = 0;
+    for (size_t i = 0; i < CART_SAVE_MIRROR_STEPS; ++i) {
+        uint8_t word[CART_SAVE_MIRROR_WORD_BYTES];
+        const uint8_t *original = originals + i * sizeof word;
+        const uint32_t address = MIRROR_WORD_ADDRESS + i * SAVE_CAPACITY_STEP;
+        if (!read_memory(profile, address, word, sizeof word, true)) return NDSC_BUS_ERROR;
+        if (!memcmp(word, original, sizeof word)) continue;
+        /* Change only where this word originally matched the anchor. */
+        if (memcmp(word, pattern, sizeof word) || memcmp(original, originals, sizeof word)) {
+            return NDSC_RESTORE_READBACK;
+        }
+        *mirrors |= 1u << i;
+    }
+    return NDSC_OK;
+}
+
+static enum ndsc_status restore_mirror_word(const save_profile *profile, const uint8_t *originals) {
+    const absolute_time_t deadline = make_timeout_time_ms(350);
+    uint8_t status;
+    do {
+        if (!exchange(SPI_READ_STATUS, 0, &status, 1, true)) return NDSC_BUS_ERROR;
+        if (!(status & SPI_BUSY)) break;
+        sleep_us(500);
+    } while (!time_reached(deadline));
+    if (status == SPI_WRITE_ENABLED && !exchange(SPI_WRITE_DISABLE, 0, NULL, 0, true)) {
+        return NDSC_BUS_ERROR;
+    }
+    enum ndsc_status result = write_chunk(profile, &resolved_write, MIRROR_WORD_ADDRESS, originals);
+    if (result != NDSC_OK) return result;
+    uint8_t unchanged;
+    return sample_mirror_words(profile, originals, originals, &unchanged);
+}
+
 enum ndsc_status cart_save_resolve(const uint8_t originals[CART_SAVE_MIRROR_BYTES], uint8_t *detected) {
     if (!cart_save_can_resolve()) return NDSC_LOCKED;
-    static const uint16_t boundaries[] = {0x1fff, 0x3fff, 0x7fff, 0xffff};
-    static const uint8_t profiles[] = {3, 13, 7, 4};
     const save_profile *profile = profile_for(4);
-    const write_geometry one_byte = {.opcode = 0x02, .chunk_size = 1};
-    enum ndsc_status result = NDSC_OK;
-    *detected = 4;
+    static const uint8_t profiles[CART_SAVE_MIRROR_STEPS] = {3, 13, 20, 7, 21, 22, 23, 4};
+    static const uint8_t pattern_masks[] = {0xff, 0x55};
+    uint8_t mirrors[count_of(pattern_masks)] = {0};
+
+    cart_save_clear_resolution();
     keep_reset_released = true;
-    for (size_t i = 0; i + 1 < count_of(boundaries); ++i) {
-        uint8_t low, high;
-        if (!read_memory(profile, boundaries[i], &low, 1, true) ||
-            !read_memory(profile, boundaries[i + 1], &high, 1, true)) {
-            result = NDSC_BUS_ERROR;
-            break;
+    uint8_t unchanged;
+    enum ndsc_status result = sample_mirror_words(profile, originals, originals, &unchanged);
+    if (result == NDSC_OK) {
+        for (size_t pass = 0; pass < count_of(pattern_masks); ++pass) {
+            uint8_t pattern[CART_SAVE_MIRROR_WORD_BYTES];
+            for (size_t i = 0; i < sizeof pattern; ++i) pattern[i] = originals[i] ^ pattern_masks[pass];
+            result = write_chunk(profile, &resolved_write, MIRROR_WORD_ADDRESS, pattern);
+            if (result != NDSC_OK) break;
+            result = sample_mirror_words(profile, originals, pattern, &mirrors[pass]);
+            if (result != NDSC_OK) break;
         }
-        if (low != originals[i] || high != originals[i + 1]) {
-            result = NDSC_RESTORE_READBACK;
-            break;
-        }
-        /* Different contents exclude aliasing without writing. */
-        if (low != high) continue;
-        const uint8_t test = (uint8_t)~low;
-        result = write_chunk(profile, &one_byte, boundaries[i], &test);
-        if (result != NDSC_OK) break;
-        bool sampled = read_memory(profile, boundaries[i + 1], &high, 1, true);
-        result = write_chunk(profile, &one_byte, boundaries[i], &low);
-        if (result != NDSC_OK) break;
-        uint8_t after;
-        if (!sampled || !read_memory(profile, boundaries[i + 1], &after, 1, true)) {
-            result = NDSC_BUS_ERROR;
-            break;
-        }
-        if (after != low || (high != low && high != test)) {
-            result = NDSC_RESTORE_READBACK;
-            break;
-        }
-        if (high == test) {
-            *detected = profiles[i];
-            break;
-        }
+        /* Even a failed transfer may have initiated a write. Restore once, then verify. */
+        enum ndsc_status restore = restore_mirror_word(profile, originals);
+        if (restore != NDSC_OK) result = restore;
     }
     keep_reset_released = false;
     gpio_put(CART_RESET, false);
-    if (result == NDSC_OK) resolved_profile = *detected;
-    else cart_save_clear_resolution();
-    return result;
+    if (result != NDSC_OK) return result;
+    if (mirrors[0] != mirrors[1] || !(mirrors[0] & 1u)) return NDSC_RESTORE_READBACK;
+
+    size_t period = 1;
+    while (period < CART_SAVE_MIRROR_STEPS && !(mirrors[0] & (1u << period))) ++period;
+    uint8_t expected = 0;
+    for (size_t i = 0; i < CART_SAVE_MIRROR_STEPS; i += period) expected |= 1u << i;
+    if (mirrors[0] != expected) return NDSC_RESTORE_READBACK;
+
+    *detected = resolved_profile = profiles[period - 1];
+    return NDSC_OK;
 }
 
 static enum ndsc_status bt_write_page(uint32_t offset, const uint8_t page[CART_SAVE_PAGE_SIZE]) {
